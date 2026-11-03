@@ -1,0 +1,46 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Grafite arroxeado com violeta. */
+:root {
+  --base: 16 14 24;
+  --surface: 26 23 38;
+  --surface2: 39 35 56;
+  --line: 58 52 82;
+  --accent: 139 92 246;
+  --accent-400: 167 139 250;
+  --accent-600: 124 58 237;
+  --accent-700: 109 40 217;
+  --glow: 217 70 239;
+  --font-display: 'Plus Jakarta Sans';
+  --font-sans: 'Plus Jakarta Sans';
+}
+
+html { scroll-behavior: smooth; }
+
+body {
+  min-height: 100vh;
+  background-color: rgb(var(--base));
+  font-family: 'Plus Jakarta Sans', Inter, system-ui, sans-serif;
+}
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: rgb(var(--line)); border-radius: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+::selection { background: rgb(var(--accent) / 0.4); }
+
+.glass {
+  background: rgb(var(--surface) / 0.65);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgb(var(--line) / 0.6);
+}
+
+/* barra de posição do player: área de toque maior em telas de toque */
+@media (pointer: coarse) {
+  input[type='range'].seek { height: 28px; }
+}

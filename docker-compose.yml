@@ -1,0 +1,43 @@
+# StreamHub IPTV: banco, API e interface. Portas diferentes do StreamHub principal, para os dois rodarem juntos.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-streamhub_iptv}
+      POSTGRES_USER: ${DB_USER:-streamhub}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-streamhub}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-streamhub}"]
+      interval: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-streamhub_iptv}
+      DB_USER: ${DB_USER:-streamhub}
+      DB_PASSWORD: ${DB_PASSWORD:-streamhub}
+      APP_ADMIN_USER: ${APP_ADMIN_USER:-admin}
+      APP_ADMIN_PASSWORD: ${APP_ADMIN_PASSWORD:-admin}
+      APP_SECRET: ${APP_SECRET:-change-me-in-production}
+      APP_CORS_ORIGINS: http://localhost:${FRONTEND_PORT:-5174}
+    ports:
+      - "${BACKEND_PORT:-8082}:8080"
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      API_URL: http://backend:8080
+    depends_on: [backend]
+    ports:
+      - "${FRONTEND_PORT:-5174}:5173"
+
+volumes:
+  pgdata:
