@@ -24,4 +24,6 @@ public class ChannelSource {
     /** De onde vem a lista (ex.: "iptv-org · Brasil"). */
     private String origin;
     private int position = 100;
+    /** "TV" (página TV ao vivo) ou "IPTV" (modo IPTV: filmes, séries e canais). */
+    private String section = "TV";
 }

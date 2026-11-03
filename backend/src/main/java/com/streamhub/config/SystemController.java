@@ -10,6 +10,6 @@ public class SystemController {
 
     @GetMapping("/api/system/status")
     public Map<String, Object> status() {
-        return Map.of("app", "streamhub", "status", "UP", "javaVersion", System.getProperty("java.version"));
+        return Map.of("app", "streamhub-iptv", "status", "UP", "javaVersion", System.getProperty("java.version"));
     }
 }

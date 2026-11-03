@@ -90,9 +90,11 @@ public class ChannelService {
 
     // ---------- fontes ----------
 
-    public List<ChannelSource> sources() { return repo.findAllByOrderByPositionAscIdAsc(); }
+    public List<ChannelSource> sources(String section) { return repo.findAllBySectionOrderByPositionAscIdAsc(normalizeSection(section)); }
 
-    public ChannelSource addSource(String name, String url, String origin) {
+    static String normalizeSection(String section) { return "IPTV".equalsIgnoreCase(section) ? "IPTV" : "TV"; }
+
+    public ChannelSource addSource(String name, String url, String origin, String section) {
         if (name == null || name.isBlank()) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Informe um nome");
         if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "A URL da lista precisa começar com http:// ou https://");
@@ -101,6 +103,7 @@ public class ChannelService {
         s.setName(name.trim());
         s.setUrl(url.trim());
         if (origin != null && !origin.isBlank()) s.setOrigin(origin.trim());
+        s.setSection(normalizeSection(section));
         s.setPosition(100 + (int) repo.count());
         return repo.save(s);
     }
@@ -115,6 +118,18 @@ public class ChannelService {
     // ---------- canais ----------
 
     public List<Channel> channels(long sourceId) {
+        List<M3uParser.Entry> entries = entries(sourceId);
+        List<Channel> out = new ArrayList<>();
+        for (int i = 0; i < entries.size(); i++) {
+            M3uParser.Entry e = entries.get(i);
+            out.add(new Channel(i, e.name(), e.logo(), e.group().split(";")[0], GenreClassifier.classify(e.group(), e.name()),
+                isHls(e.url()), isDirectVideo(e.url()), playUrl(sourceId, i)));
+        }
+        return out;
+    }
+
+    /** Itens da lista (em cache por 1 h). A mesma instância é devolvida enquanto o cache vale. */
+    List<M3uParser.Entry> entries(long sourceId) {
         ChannelSource src = repo.findById(sourceId).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
         Cached c = cache.get(sourceId);
         if (c == null || c.expires() < System.currentTimeMillis()) {
@@ -122,23 +137,22 @@ public class ChannelService {
             c = new Cached(M3uParser.parse(text), System.currentTimeMillis() + 3600_000);
             cache.put(sourceId, c);
         }
-        List<Channel> out = new ArrayList<>();
-        List<M3uParser.Entry> entries = c.entries();
-        for (int i = 0; i < entries.size(); i++) {
-            M3uParser.Entry e = entries.get(i);
-            out.add(new Channel(i, e.name(), e.logo(), e.group().split(";")[0], GenreClassifier.classify(e.group(), e.name()),
-                e.url().toLowerCase().contains(".m3u8"), isDirectVideo(e.url()),
-                "/api/channels/play/" + sourceId + "/" + i + "?t=" + sign("entry:" + sourceId + ":" + i)));
-        }
-        return out;
+        return c.entries();
     }
+
+    /** Endereço assinado do proxy para o item `index` da lista. */
+    String playUrl(long sourceId, int index) {
+        return "/api/channels/play/" + sourceId + "/" + index + "?t=" + sign("entry:" + sourceId + ":" + index);
+    }
+
+    static boolean isHls(String url) { return url.toLowerCase().contains(".m3u8"); }
 
     private byte[] fetch(URI uri, int limit) {
         try {
             HttpResponse<InputStream> r = open(uri);
             try (InputStream in = r.body()) {
                 byte[] data = in.readNBytes(limit + 1);
-                if (data.length > limit) throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_BIG", "Lista grande demais (limite atual: " + limit / (1024 * 1024) + " MB). Ajuste em Configurações > TV ao vivo.");
+                if (data.length > limit) throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_BIG", "Lista grande demais (limite atual: " + limit / (1024 * 1024) + " MB).");
                 return data;
             }
         } catch (IOException e) {
@@ -157,7 +171,8 @@ public class ChannelService {
     /** Vídeo que a tag &lt;video&gt; toca sem hls.js (filmes e séries das listas). */
     static boolean isDirectVideo(String url) {
         String path = url.split("[?#]", 2)[0].toLowerCase(); // sem URI.create: uma URL malformada não derruba a lista toda
-        return path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".webm");
+        // MKV: Chrome/Edge tocam quando o vídeo é H.264/VP9 e o áudio AAC/Opus (comum nas listas IPTV)
+        return path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".webm") || path.endsWith(".mkv");
     }
 
     private HttpResponse<InputStream> open(URI start, String range) throws IOException, InterruptedException {

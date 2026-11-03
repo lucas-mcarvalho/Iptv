@@ -1,0 +1,153 @@
+package com.streamhub.channels;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+
+import com.streamhub.config.ApiException;
+
+/** Modo IPTV: catálogo de filmes, séries e canais montado a partir das listas M3U da seção "IPTV". */
+@Service
+public class IptvService {
+    /** `id`: índice do item na lista (filme/canal) ou chave da série. */
+    public record Item(String id, String type, String name, String poster, String group, Integer year,
+                       String playUrl, boolean hls, boolean direct, Integer episodes) {}
+
+    public record Row(String type, String group, int total, List<Item> items) {}
+
+    public record Home(int live, int movies, int series, List<Row> rows) {}
+
+    public record GroupCount(String name, int count) {}
+
+    public record Page(int total, List<Item> items, List<GroupCount> groups) {}
+
+    public record EpisodeView(String id, int season, int episode, String title, String playUrl, boolean hls, boolean direct) {}
+
+    public record ShowView(String id, String name, String poster, String group, List<EpisodeView> episodes) {}
+
+    private static final int ROW_ITEMS = 20;
+    private static final int MAX_ROWS_PER_TYPE = 10;
+    private static final int MAX_PAGE = 200;
+
+    private final ChannelService channels;
+    private final ChannelSourceRepository repo;
+    private final ConcurrentHashMap<Long, IptvCatalog.Index> indexes = new ConcurrentHashMap<>();
+
+    public IptvService(ChannelService channels, ChannelSourceRepository repo) {
+        this.channels = channels;
+        this.repo = repo;
+    }
+
+    private IptvCatalog.Index index(long sourceId) {
+        ChannelSource src = repo.findById(sourceId).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
+        if (!"IPTV".equals(src.getSection())) throw new ApiException(HttpStatus.BAD_REQUEST, "NOT_IPTV", "Esta lista não é uma lista IPTV");
+        List<M3uParser.Entry> entries = channels.entries(sourceId);
+        IptvCatalog.Index idx = indexes.get(sourceId);
+        if (idx == null || idx.entries() != entries) { // a lista foi baixada de novo: refaz o índice
+            idx = IptvCatalog.build(entries);
+            indexes.put(sourceId, idx);
+        }
+        return idx;
+    }
+
+    private Item entryItem(long sourceId, IptvCatalog.Index idx, int i, String type) {
+        M3uParser.Entry e = idx.entries().get(i);
+        String name = "MOVIE".equals(type) ? cleanTitle(e.name()) : e.name();
+        return new Item(String.valueOf(i), type, name, e.logo(), e.group(), "MOVIE".equals(type) ? IptvCatalog.year(e.name()) : null,
+            channels.playUrl(sourceId, i), ChannelService.isHls(e.url()), ChannelService.isDirectVideo(e.url()), null);
+    }
+
+    private static Item showItem(IptvCatalog.Show s) {
+        return new Item(s.key(), "SERIES", s.name(), s.poster(), s.group(), IptvCatalog.year(s.name()), null, false, false, s.episodes().size());
+    }
+
+    /** "Filme (2023)" → "Filme"; o ano vai num campo próprio. */
+    static String cleanTitle(String name) {
+        String t = name.replaceAll("\\s*[(\\[](?:19|20)\\d{2}[)\\]]\\s*$", "").trim();
+        return t.isEmpty() ? name : t;
+    }
+
+    public Home home(long sourceId) {
+        IptvCatalog.Index idx = index(sourceId);
+        List<Row> movieRows = new ArrayList<>(), seriesRows = new ArrayList<>();
+
+        Map<String, List<Integer>> movieGroups = new LinkedHashMap<>();
+        for (int i : idx.movies()) movieGroups.computeIfAbsent(idx.entries().get(i).group(), g -> new ArrayList<>()).add(i);
+        for (var g : movieGroups.entrySet()) {
+            if (movieRows.size() >= MAX_ROWS_PER_TYPE) break;
+            movieRows.add(new Row("MOVIE", g.getKey(), g.getValue().size(),
+                g.getValue().stream().limit(ROW_ITEMS).map(i -> entryItem(sourceId, idx, i, "MOVIE")).toList()));
+        }
+
+        Map<String, List<IptvCatalog.Show>> seriesGroups = new LinkedHashMap<>();
+        for (IptvCatalog.Show s : idx.series()) seriesGroups.computeIfAbsent(s.group(), g -> new ArrayList<>()).add(s);
+        for (var g : seriesGroups.entrySet()) {
+            if (seriesRows.size() >= MAX_ROWS_PER_TYPE) break;
+            seriesRows.add(new Row("SERIES", g.getKey(), g.getValue().size(),
+                g.getValue().stream().limit(ROW_ITEMS).map(IptvService::showItem).toList()));
+        }
+
+        // intercala filmes e séries; canais ao vivo entram como uma fileira no fim
+        List<Row> rows = new ArrayList<>();
+        for (int n = 0; n < Math.max(movieRows.size(), seriesRows.size()); n++) {
+            if (n < movieRows.size()) rows.add(movieRows.get(n));
+            if (n < seriesRows.size()) rows.add(seriesRows.get(n));
+        }
+        if (!idx.live().isEmpty()) {
+            rows.add(new Row("LIVE", "Canais ao vivo", idx.live().size(),
+                idx.live().stream().limit(ROW_ITEMS).map(i -> entryItem(sourceId, idx, i, "LIVE")).toList()));
+        }
+        return new Home(idx.live().size(), idx.movies().size(), idx.series().size(), rows);
+    }
+
+    public Page items(long sourceId, String type, String group, String q, int offset, int limit) {
+        IptvCatalog.Index idx = index(sourceId);
+        String t = type == null ? "MOVIE" : type.toUpperCase();
+        String needle = IptvCatalog.fold(q == null ? "" : q.trim());
+        limit = Math.max(1, Math.min(limit, MAX_PAGE));
+        offset = Math.max(0, offset);
+
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        List<Item> matched = new ArrayList<>();
+        int total = 0;
+        if ("SERIES".equals(t)) {
+            for (IptvCatalog.Show s : idx.series()) {
+                counts.merge(s.group(), 1, Integer::sum);
+                if ((group == null || group.isEmpty() || group.equals(s.group())) && (needle.isEmpty() || IptvCatalog.fold(s.name()).contains(needle))) {
+                    if (total >= offset && matched.size() < limit) matched.add(showItem(s));
+                    total++;
+                }
+            }
+        } else {
+            List<Integer> list = "LIVE".equals(t) ? idx.live() : idx.movies();
+            String kind = "LIVE".equals(t) ? "LIVE" : "MOVIE";
+            for (int i : list) {
+                M3uParser.Entry e = idx.entries().get(i);
+                counts.merge(e.group(), 1, Integer::sum);
+                if ((group == null || group.isEmpty() || group.equals(e.group())) && (needle.isEmpty() || IptvCatalog.fold(e.name()).contains(needle))) {
+                    if (total >= offset && matched.size() < limit) matched.add(entryItem(sourceId, idx, i, kind));
+                    total++;
+                }
+            }
+        }
+        List<GroupCount> groups = counts.entrySet().stream().map(en -> new GroupCount(en.getKey(), en.getValue())).toList();
+        return new Page(total, matched, groups);
+    }
+
+    public ShowView show(long sourceId, String key) {
+        IptvCatalog.Index idx = index(sourceId);
+        IptvCatalog.Show s = idx.byKey().get(key);
+        if (s == null) throw new ApiException(HttpStatus.NOT_FOUND, "NO_SERIES", "Série não encontrada (a lista pode ter mudado)");
+        List<EpisodeView> eps = s.episodes().stream().map(ep -> {
+            String url = idx.entries().get(ep.index()).url();
+            return new EpisodeView(String.valueOf(ep.index()), ep.season(), ep.episode(), ep.title(), channels.playUrl(sourceId, ep.index()),
+                ChannelService.isHls(url), ChannelService.isDirectVideo(url));
+        }).toList();
+        return new ShowView(s.key(), s.name(), s.poster(), s.group(), eps);
+    }
+}

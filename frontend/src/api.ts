@@ -122,4 +122,16 @@ export type DownloadFile = { index: number; name: string; size: number; progress
 
 export type ChannelSource = { id: number; name: string; origin?: string; url: string; builtin: boolean; position: number }
 export type Channel = { id: number; name: string; logo?: string; group: string; genres: string[]; hls: boolean; direct: boolean; playUrl: string }
+
+export type IptvType = 'MOVIE' | 'SERIES' | 'LIVE'
+export type IptvItem = {
+  id: string; type: IptvType; name: string; poster?: string; group: string; year?: number
+  playUrl?: string; hls: boolean; direct: boolean; episodes?: number
+}
+export type IptvRow = { type: IptvType; group: string; total: number; items: IptvItem[] }
+export type IptvHome = { live: number; movies: number; series: number; rows: IptvRow[] }
+export type IptvPage = { total: number; items: IptvItem[]; groups: { name: string; count: number }[] }
+export type IptvEpisode = { id: string; season: number; episode: number; title: string; playUrl: string; hls: boolean; direct: boolean }
+export type IptvShow = { id: string; name: string; poster?: string; group: string; episodes: IptvEpisode[] }
+
 export const GENRE_ORDER = ['Desenho', 'Filmes', 'Séries', 'Esportes', 'Notícias', 'Música', 'Documentários', 'Entretenimento', 'Religioso', 'Educação', 'Culinária', 'Compras', 'Outros']

@@ -21,7 +21,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 public class ChannelController {
     public record SourceView(Long id, String name, String origin, String url, boolean builtin, int position) {}
 
-    public record AddSource(String name, String url, String origin) {}
+    public record AddSource(String name, String url, String origin, String section) {}
 
     private final ChannelService service;
 
@@ -43,13 +43,13 @@ public class ChannelController {
     }
 
     @GetMapping("/sources")
-    public List<SourceView> sources() {
-        return service.sources().stream().map(s -> new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition())).toList();
+    public List<SourceView> sources(@RequestParam(defaultValue = "TV") String section) {
+        return service.sources(section).stream().map(s -> new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition())).toList();
     }
 
     @PostMapping("/sources")
     public SourceView add(@RequestBody AddSource req) {
-        ChannelSource s = service.addSource(req.name(), req.url(), req.origin());
+        ChannelSource s = service.addSource(req.name(), req.url(), req.origin(), req.section());
         return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition());
     }
 

@@ -9,9 +9,9 @@
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.streamhub</groupId>
-	<artifactId>streamhub</artifactId>
+	<artifactId>streamhub-iptv</artifactId>
 	<version>0.0.1-SNAPSHOT</version>
-	<name>streamhub</name>
+	<name>streamhub-iptv</name>
 	<description/>
 	<url/>
 	<licenses>
