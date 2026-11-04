@@ -1,43 +1,73 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronLeft, ChevronRight, Film, Heart, Info, ListVideo, MonitorPlay, Play, Plus, Radio, Search, Trash2, Tv, X } from 'lucide-react'
 import LivePlayer from '../components/LivePlayer'
-import { api, type Channel, type ChannelSource, type IptvEpisode, type IptvHome, type IptvItem, type IptvPage, type IptvShow, type IptvType } from '../api'
+import { api, type Channel, type ChannelSource, type IptvEpisode, type IptvHome, type IptvItem, type IptvPage, type IptvResume, type IptvShow, type IptvType } from '../api'
 import { useToast } from '../components/Toast'
 import { btn, btnGhost, input, Modal, Notice, PosterSkeleton, Spinner } from '../components/ui'
 import { useAsync } from '../hooks'
 
-export type IptvView = 'home' | IptvType
+export type IptvView = 'home' | 'saved' | IptvType
 
 const SOURCE_KEY = 'streamhub.iptv.source'
+/** Favoritos antigos, guardados só no navegador: são levados para o servidor na primeira visita. */
 const FAV_KEY = 'streamhub.iptv.favs'
 const PAGE = 60
 
 const VIEW_PATH: Record<IptvType, string> = { MOVIE: '/movies', SERIES: '/series', LIVE: '/live' }
 const TYPE_LABEL: Record<IptvType, string> = { MOVIE: 'Filmes', SERIES: 'Séries', LIVE: 'Canais ao vivo' }
 
-// ---------- armazenamento local (favoritos e lista escolhida) ----------
+// ---------- armazenamento (lista escolhida no navegador; salvos e progresso no servidor) ----------
 
 const store = {
   get: (k: string) => { try { return localStorage.getItem(k) } catch { return null } },
   set: (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* sem armazenamento */ } },
 }
 
-type Fav = IptvItem & { source: number }
-const favKey = (source: number, it: { type: string; id: string }) => `${source}|${it.type}|${it.id}`
+const itemKey = (it: { type: string; id: string }) => `${it.type}|${it.id}`
+const saveBody = (it: IptvItem) => ({ type: it.type, id: it.id, name: it.name, poster: it.poster, group: it.group, year: it.year })
 
-function useFavs() {
-  const [favs, setFavs] = useState<Fav[]>(() => { try { return JSON.parse(store.get(FAV_KEY) ?? '[]') } catch { return [] } })
-  const has = (source: number, it: IptvItem) => favs.some((f) => favKey(f.source, f) === favKey(source, it))
-  const toggle = (source: number, it: IptvItem) => setFavs((prev) => {
-    const k = favKey(source, it)
-    const next = prev.some((f) => favKey(f.source, f) === k) ? prev.filter((f) => favKey(f.source, f) !== k) : [{ ...it, source }, ...prev]
-    store.set(FAV_KEY, JSON.stringify(next))
-    return next
-  })
-  return { favs, has, toggle }
+/** Salvos e "continuar assistindo" da lista atual. Ficam no servidor, então valem em qualquer aparelho. */
+function useLibrary(source: number | null) {
+  const toast = useToast()
+  const [saved, setSaved] = useState<IptvItem[]>([])
+  const [resume, setResume] = useState<IptvResume[]>([])
+  const loadSaved = useCallback(() => { if (source != null) api<IptvItem[]>(`/iptv/${source}/saved`).then(setSaved).catch(() => {}) }, [source])
+  const loadResume = useCallback(() => { if (source != null) api<IptvResume[]>(`/iptv/${source}/resume`).then(setResume).catch(() => {}) }, [source])
+  useEffect(() => { setSaved([]); setResume([]); loadSaved(); loadResume() }, [loadSaved, loadResume])
+
+  useEffect(() => {
+    if (source == null) return
+    let old: (IptvItem & { source: number })[]
+    try { old = JSON.parse(store.get(FAV_KEY) ?? '[]') } catch { return }
+    const mine = old.filter((f) => f.source === source)
+    if (!mine.length) return
+    Promise.all(mine.map((f) => api(`/iptv/${source}/saved`, { method: 'PUT', json: saveBody(f) })))
+      .then(() => { store.set(FAV_KEY, JSON.stringify(old.filter((f) => f.source !== source))); loadSaved() })
+      .catch(() => {})
+  }, [source, loadSaved])
+
+  const has = (it: IptvItem) => saved.some((x) => itemKey(x) === itemKey(it))
+  const toggle = (it: IptvItem) => {
+    if (source == null) return
+    const on = has(it)
+    setSaved((prev) => (on ? prev.filter((x) => itemKey(x) !== itemKey(it)) : [it, ...prev]))
+    const req = on ? api(`/iptv/${source}/saved?type=${it.type}&id=${encodeURIComponent(it.id)}`, { method: 'DELETE' })
+      : api(`/iptv/${source}/saved`, { method: 'PUT', json: saveBody(it) })
+    req.then(() => toast(on ? 'Removido dos salvos' : 'Adicionado aos salvos')).catch((e) => { toast((e as Error).message, 'err'); loadSaved() })
+  }
+  const resumeOf = (it: { type: string; id: string }) => resume.find((r) => itemKey(r.item) === itemKey(it))
+  const forget = (r: IptvResume) => {
+    if (source == null) return
+    setResume((prev) => prev.filter((x) => x !== r))
+    api(`/iptv/${source}/resume?type=${r.item.type}&id=${encodeURIComponent(r.item.id)}`, { method: 'DELETE' })
+      .catch((e) => { toast((e as Error).message, 'err'); loadResume() })
+  }
+  return { saved, resume, has, toggle, resumeOf, forget, loadResume }
 }
+
+type Library = ReturnType<typeof useLibrary>
 
 function useIptvSources() {
   const sources = useAsync(() => api<ChannelSource[]>('/channels/sources?section=IPTV'), [])
@@ -86,9 +116,41 @@ function ItemCard({ it, onOpen, fav, onFav, fluid }: { it: IptvItem; onOpen: () 
         <div className="mt-2 truncate text-sm font-semibold transition group-hover:text-accent-400" title={it.name}>{it.name}</div>
         <div className="truncate text-xs text-zinc-400">{[it.year, it.group].filter(Boolean).join(' · ')}</div>
       </button>
-      <button onClick={onFav} title={fav ? 'Remover da minha lista' : 'Adicionar à minha lista'}
+      <button onClick={onFav} title={fav ? 'Remover dos salvos' : 'Salvar'}
         className="absolute right-2 top-2 rounded-full bg-black/60 p-1.5 backdrop-blur transition md:opacity-0 md:group-hover:opacity-100">
         <Heart size={14} className={fav ? 'fill-accent-500 text-accent-500' : ''} />
+      </button>
+    </motion.div>
+  )
+}
+
+/** "Faltam 1 h 20 min" / "Faltam 12 min". */
+function timeLeft(r: IptvResume) {
+  if (r.duration <= 0) return null
+  const m = Math.max(1, Math.round((r.duration - r.position) / 60))
+  return `Faltam ${m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`}`
+}
+
+function ResumeCard({ r, onOpen, onRemove, fluid }: { r: IptvResume; onOpen: () => void; onRemove: () => void; fluid?: boolean }) {
+  const pct = r.duration > 0 ? Math.min(100, (r.position / r.duration) * 100) : 0
+  const ep = r.item.type === 'SERIES' && r.episode ? `T${r.episode.season} E${r.episode.episode}` : null
+  return (
+    <motion.div className={`group relative ${fluid ? 'w-full' : 'w-36 shrink-0 sm:w-44'}`} whileHover={{ y: -6 }} initial={{ opacity: 0, y: 16 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: '40px' }}>
+      <button onClick={onOpen} className="block w-full text-left">
+        <div className="relative aspect-[2/3] overflow-hidden rounded-2xl bg-surface2 shadow-lg ring-1 ring-white/5 transition group-hover:shadow-accent-500/25 group-hover:ring-accent-500/60">
+          <Poster src={r.item.poster} name={r.item.name} />
+          <div className="absolute inset-0 grid place-items-center bg-black/40 opacity-0 transition group-hover:opacity-100">
+            <span className="grid h-12 w-12 place-items-center rounded-full bg-accent-500 shadow-lg"><Play size={20} fill="white" className="ml-0.5" /></span>
+          </div>
+          {ep && <span className="absolute left-2 top-2 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-bold backdrop-blur">{ep}</span>}
+          <div className="absolute inset-x-0 bottom-0 h-1.5 bg-white/20"><div className="h-full bg-accent-500" style={{ width: `${pct}%` }} /></div>
+        </div>
+        <div className="mt-2 truncate text-sm font-semibold transition group-hover:text-accent-400" title={r.item.name}>{r.item.name}</div>
+        <div className="truncate text-xs text-zinc-400">{ep && pct === 0 ? 'Próximo episódio' : timeLeft(r) ?? r.item.group}</div>
+      </button>
+      <button onClick={onRemove} title="Remover de continuar assistindo"
+        className="absolute right-2 top-2 rounded-full bg-black/60 p-1.5 backdrop-blur transition md:opacity-0 md:group-hover:opacity-100">
+        <X size={14} />
       </button>
     </motion.div>
   )
@@ -159,9 +221,13 @@ function Hero({ items, onOpen }: { items: IptvItem[]; onOpen: (it: IptvItem) => 
 
 // ---------- player e episódios ----------
 
-type Playing = { title: string; sub?: string; channel: Channel; list?: Channel[]; index?: number; fav?: IptvItem }
+/** `startAt`: segundo em que o vídeo começa (continuar de onde parou). */
+type Playing = { title: string; sub?: string; channel: Channel; list?: Channel[]; index?: number; fav?: IptvItem; startAt?: number }
 
-function PlayerOverlay({ p, onClose, onStep, fav, onFav }: { p: Playing; onClose: () => void; onStep: (d: number) => void; fav: boolean; onFav: () => void }) {
+function PlayerOverlay({ p, onClose, onStep, fav, onFav, onProgress }: {
+  p: Playing; onClose: () => void; onStep: (d: number) => void; fav: boolean; onFav: () => void
+  onProgress: (channel: Channel, position: number, duration: number) => void
+}) {
   useEffect(() => {
     const h = (e: KeyboardEvent) => { if (e.key === 'Escape' && !document.fullscreenElement) onClose() }
     window.addEventListener('keydown', h)
@@ -180,7 +246,7 @@ function PlayerOverlay({ p, onClose, onStep, fav, onFav }: { p: Playing; onClose
           </div>
           <button onClick={onClose} aria-label="Fechar" className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white/10 transition hover:bg-white/20"><X size={20} /></button>
         </div>
-        <LivePlayer channel={p.channel} favorite={fav} onFavorite={onFav}
+        <LivePlayer channel={p.channel} favorite={fav} onFavorite={onFav} startAt={p.startAt} onProgress={onProgress}
           onPrev={many ? () => onStep(-1) : undefined} onNext={many ? () => onStep(1) : undefined} />
         <p className="mt-3 px-4 text-center text-xs text-zinc-500 sm:px-0">Se o vídeo não abrir, o arquivo pode usar um formato que o navegador não toca (ex.: áudio AC3/DTS ou vídeo HEVC).</p>
       </div>
@@ -188,11 +254,14 @@ function PlayerOverlay({ p, onClose, onStep, fav, onFav }: { p: Playing; onClose
   )
 }
 
-function SeriesModal({ source, item, onClose, onPlay }: { source: number; item: IptvItem; onClose: () => void; onPlay: (show: IptvShow, ep: IptvEpisode) => void }) {
+function SeriesModal({ source, item, resume, onClose, onPlay }: {
+  source: number; item: IptvItem; resume?: IptvResume; onClose: () => void; onPlay: (show: IptvShow, ep: IptvEpisode, startAt?: number) => void
+}) {
   const { data, loading, error } = useAsync(() => api<IptvShow>(`/iptv/${source}/series?key=${encodeURIComponent(item.id)}`), [source, item.id])
   const seasons = useMemo(() => [...new Set((data?.episodes ?? []).map((e) => e.season))].sort((a, b) => a - b), [data])
   const [season, setSeason] = useState<number | null>(null)
-  const cur = season ?? seasons[0]
+  const at = resume?.episode && data?.episodes.find((e) => e.id === resume.episode?.id)
+  const cur = season ?? (at ? at.season : seasons[0])
   const eps = (data?.episodes ?? []).filter((e) => e.season === cur)
   return (
     <Modal title={item.name} onClose={onClose} wide>
@@ -201,6 +270,11 @@ function SeriesModal({ source, item, onClose, onPlay }: { source: number; item: 
         <div className="text-sm text-zinc-400">
           <p>{item.group}</p>
           {data && <p className="mt-1">{seasons.length} temporada(s) · {data.episodes.length} episódio(s)</p>}
+          {at && resume && (
+            <button className={btn + ' mt-4'} onClick={() => onPlay(data!, at, resume.position)}>
+              <Play size={16} fill="currentColor" />{resume.position > 0 ? 'Continuar' : 'Assistir'} T{at.season} E{at.episode}
+            </button>
+          )}
         </div>
       </div>
       {error && <Notice text={error} />}
@@ -217,14 +291,19 @@ function SeriesModal({ source, item, onClose, onPlay }: { source: number; item: 
             </div>
           )}
           <div className="space-y-1.5">
-            {eps.map((e) => (
-              <button key={e.id} onClick={() => data && onPlay(data, e)}
-                className="group flex w-full items-center gap-3 rounded-xl border border-line bg-surface/60 px-3 py-2.5 text-left transition hover:border-accent-500/60 hover:bg-surface2">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-surface2 text-xs font-bold group-hover:bg-accent-500">{e.episode}</span>
-                <span className="min-w-0 flex-1 truncate text-sm">{e.title}</span>
-                <Play size={16} className="shrink-0 text-zinc-500 group-hover:text-accent-400" />
-              </button>
-            ))}
+            {eps.map((e) => {
+              const here = at && at.id === e.id && resume
+              return (
+                <button key={e.id} onClick={() => data && onPlay(data, e, here ? resume.position : undefined)}
+                  className={`group relative flex w-full items-center gap-3 overflow-hidden rounded-xl border bg-surface/60 px-3 py-2.5 text-left transition hover:border-accent-500/60 hover:bg-surface2 ${here ? 'border-accent-500/60' : 'border-line'}`}>
+                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-surface2 text-xs font-bold group-hover:bg-accent-500">{e.episode}</span>
+                  <span className="min-w-0 flex-1 truncate text-sm">{e.title}</span>
+                  {here && <span className="shrink-0 text-xs text-accent-400">{resume.position > 0 ? timeLeft(resume) : 'Próximo'}</span>}
+                  <Play size={16} className="shrink-0 text-zinc-500 group-hover:text-accent-400" />
+                  {here && resume.duration > 0 && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-accent-500" style={{ width: `${(resume.position / resume.duration) * 100}%` }} />}
+                </button>
+              )
+            })}
           </div>
         </>
       )}
@@ -296,29 +375,53 @@ function Empty({ onAdd }: { onAdd: () => void }) {
 
 export default function Iptv({ view }: { view: IptvView }) {
   const src = useIptvSources()
-  const fav = useFavs()
+  const toast = useToast()
   const [adding, setAdding] = useState(false)
   const [series, setSeries] = useState<IptvItem | null>(null)
   const [playing, setPlaying] = useState<Playing | null>(null)
   const source = src.sourceId
+  const lib = useLibrary(source)
+  // o que cada endereço do player está tocando (filme, ou série e episódio), para guardar onde parou
+  const watching = useRef(new Map<string, { source: number; item: IptvItem; ep?: IptvEpisode }>())
 
   const open = (it: IptvItem, list?: IptvItem[]) => {
     if (it.type === 'SERIES') { setSeries(it); return }
-    const playable = (list ?? [it]).filter((x) => x.type !== 'SERIES')
+    if (!it.playUrl) { toast('Este item não está mais na lista.', 'err'); return }
+    const playable = (list ?? [it]).filter((x) => x.type !== 'SERIES' && x.playUrl)
     const chans = playable.map(asChannel)
     const index = Math.max(0, playable.findIndex((x) => x.id === it.id))
-    setPlaying({ title: it.name, sub: [it.year, it.group].filter(Boolean).join(' · '), channel: chans[index], list: it.type === 'LIVE' ? chans : undefined, index, fav: it })
+    if (it.type === 'MOVIE' && source != null) watching.current.set(chans[index].playUrl, { source, item: it })
+    setPlaying({ title: it.name, sub: [it.year, it.group].filter(Boolean).join(' · '), channel: chans[index], list: it.type === 'LIVE' ? chans : undefined, index, fav: it,
+      startAt: it.type === 'MOVIE' ? lib.resumeOf(it)?.position : undefined })
   }
-  const playEpisode = (show: IptvShow, ep: IptvEpisode) => {
+  const playEpisode = (show: IptvShow, ep: IptvEpisode, startAt?: number) => {
     const chans = show.episodes.map((e) => asChannel({ ...e, name: e.title, group: show.name }))
     const index = show.episodes.findIndex((e) => e.id === ep.id)
-    setPlaying({ title: ep.title, sub: `${show.name} · T${ep.season} E${ep.episode}`, channel: chans[index], list: chans, index })
+    const item: IptvItem = { id: show.id, type: 'SERIES', name: show.name, poster: show.poster, group: show.group, hls: false, direct: false }
+    if (source != null) show.episodes.forEach((e, n) => watching.current.set(chans[n].playUrl, { source, item, ep: e }))
+    setPlaying({ title: ep.title, sub: `${show.name} · T${ep.season} E${ep.episode}`, channel: chans[index], list: chans, index, startAt })
+  }
+  const resumeFrom = (r: IptvResume) => {
+    if (r.item.type !== 'SERIES') { open(r.item); return }
+    if (!r.episode || source == null) { setSeries(r.item); return }
+    const ep = r.episode
+    api<IptvShow>(`/iptv/${source}/series?key=${encodeURIComponent(r.item.id)}`)
+      .then((show) => playEpisode(show, show.episodes.find((e) => e.id === ep.id) ?? ep, r.position))
+      .catch((e) => toast((e as Error).message, 'err'))
+  }
+  const report = (ch: Channel, position: number, duration: number) => {
+    const w = watching.current.get(ch.playUrl)
+    if (!w) return // canal ao vivo
+    const { item, ep } = w
+    api(`/iptv/${w.source}/resume`, { method: 'PUT', json: { ...saveBody(item), episodeId: ep?.id, season: ep?.season, episode: ep?.episode, episodeTitle: ep?.title, position, duration } })
+      .then(lib.loadResume).catch(() => {})
   }
   const step = (d: number) => setPlaying((p) => {
     if (!p?.list?.length) return p
     const index = ((p.index ?? 0) + d + p.list.length) % p.list.length
     const c = p.list[index]
-    return { ...p, index, channel: c, title: c.name, fav: p.fav && p.fav.type === 'LIVE' ? { ...p.fav, id: String(c.id), name: c.name, poster: c.logo, group: c.group, playUrl: c.playUrl, hls: c.hls, direct: c.direct } : undefined }
+    const w = watching.current.get(c.playUrl)
+    return { ...p, index, channel: c, title: c.name, startAt: undefined, sub: w?.ep ? `${w.item.name} · T${w.ep.season} E${w.ep.episode}` : p.sub, fav: p.fav && p.fav.type === 'LIVE' ? { ...p.fav, id: String(c.id), name: c.name, poster: c.logo, group: c.group, playUrl: c.playUrl, hls: c.hls, direct: c.direct } : undefined }
   })
 
   const noLists = !src.loading && src.list.length === 0
@@ -328,27 +431,37 @@ export default function Iptv({ view }: { view: IptvView }) {
       {noLists ? <div className={view === 'home' ? 'px-5 pt-24 md:px-10' : ''}><Empty onAdd={() => setAdding(true)} /></div>
         : source == null ? <div className={view === 'home' ? 'px-5 pt-24 md:px-10' : ''}><Spinner /></div>
         : view === 'home'
-          ? <HomeView source={source} src={src} fav={fav} onAdd={() => setAdding(true)} onOpen={open} />
-          : <BrowseView key={source + view} type={view} source={source} src={src} fav={fav} onAdd={() => setAdding(true)} onOpen={open} />}
+          ? <HomeView source={source} src={src} lib={lib} onAdd={() => setAdding(true)} onOpen={open} onResume={resumeFrom} />
+          : view === 'saved'
+            ? <SavedView source={source} src={src} lib={lib} onAdd={() => setAdding(true)} onOpen={open} onResume={resumeFrom} />
+            : <BrowseView key={source + view} type={view} source={source} src={src} lib={lib} onAdd={() => setAdding(true)} onOpen={open} onResume={resumeFrom} />}
 
       <AnimatePresence>
-        {series && source != null && <SeriesModal source={source} item={series} onClose={() => setSeries(null)} onPlay={(s, e) => playEpisode(s, e)} />}
+        {series && source != null && <SeriesModal source={source} item={series} resume={lib.resumeOf(series)} onClose={() => setSeries(null)} onPlay={playEpisode} />}
       </AnimatePresence>
       <AnimatePresence>
-        {playing && <PlayerOverlay p={playing} onClose={() => setPlaying(null)} onStep={step}
-          fav={!!playing.fav && source != null && fav.has(source, playing.fav)} onFav={() => playing.fav && source != null && fav.toggle(source, playing.fav)} />}
+        {playing && <PlayerOverlay p={playing} onClose={() => setPlaying(null)} onStep={step} onProgress={report}
+          fav={!!playing.fav && lib.has(playing.fav)} onFav={() => playing.fav && lib.toggle(playing.fav)} />}
       </AnimatePresence>
       {adding && <AddList onClose={() => setAdding(false)} onDone={(s) => { setAdding(false); src.setSourceId(s.id); src.reload() }} />}
     </div>
   )
 }
 
-type ViewProps = { source: number; src: ReturnType<typeof useIptvSources>; fav: ReturnType<typeof useFavs>; onAdd: () => void; onOpen: (it: IptvItem, list?: IptvItem[]) => void }
+type ViewProps = {
+  source: number; src: ReturnType<typeof useIptvSources>; lib: Library; onAdd: () => void
+  onOpen: (it: IptvItem, list?: IptvItem[]) => void; onResume: (r: IptvResume) => void
+}
 
-function HomeView({ source, src, fav, onAdd, onOpen }: ViewProps) {
+const GRID: Record<IptvType, string> = {
+  MOVIE: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7',
+  SERIES: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7',
+  LIVE: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5',
+}
+
+function HomeView({ source, src, lib, onAdd, onOpen, onResume }: ViewProps) {
   const { data, loading, error } = useAsync(() => api<IptvHome>(`/iptv/${source}/home`), [source])
   const hero = (data?.rows ?? []).filter((r) => r.type !== 'LIVE').flatMap((r) => r.items.slice(0, 3))
-  const mine = fav.favs.filter((f) => f.source === source)
   return (
     <div>
       {loading ? <div className="h-[72vh] min-h-[500px] w-full animate-pulse bg-surface2" />
@@ -367,16 +480,21 @@ function HomeView({ source, src, fav, onAdd, onOpen }: ViewProps) {
             ))}
           </div>
         )}
-        {mine.length > 0 && (
-          <Rail title="Minha lista">
-            {mine.map((it) => <ItemCard key={favKey(source, it)} it={it} onOpen={() => onOpen(it)} fav onFav={() => fav.toggle(source, it)} />)}
+        {lib.resume.length > 0 && (
+          <Rail title="Continuar assistindo" more="/saved">
+            {lib.resume.map((r) => <ResumeCard key={itemKey(r.item)} r={r} onOpen={() => onResume(r)} onRemove={() => lib.forget(r)} />)}
+          </Rail>
+        )}
+        {lib.saved.length > 0 && (
+          <Rail title="Salvos" more="/saved">
+            {lib.saved.map((it) => <ItemCard key={itemKey(it)} it={it} onOpen={() => onOpen(it)} fav onFav={() => lib.toggle(it)} />)}
           </Rail>
         )}
         {loading && [0, 1, 2].map((n) => <Rail key={n} title="Carregando…" loading>{null}</Rail>)}
         {data?.rows.map((r) => (
           <Rail key={r.type + r.group} title={r.type === 'LIVE' ? r.group : `${r.type === 'SERIES' ? 'Séries' : 'Filmes'} · ${r.group}`}
             more={r.type === 'LIVE' ? VIEW_PATH.LIVE : `${VIEW_PATH[r.type]}?group=${encodeURIComponent(r.group)}`}>
-            {r.items.map((it) => <ItemCard key={it.id} it={it} onOpen={() => onOpen(it, r.items)} fav={fav.has(source, it)} onFav={() => fav.toggle(source, it)} />)}
+            {r.items.map((it) => <ItemCard key={it.id} it={it} onOpen={() => onOpen(it, r.items)} fav={lib.has(it)} onFav={() => lib.toggle(it)} />)}
           </Rail>
         ))}
         {data && data.rows.length === 0 && <p className="py-10 text-center text-zinc-500">Esta lista não tem itens reconhecidos.</p>}
@@ -385,7 +503,56 @@ function HomeView({ source, src, fav, onAdd, onOpen }: ViewProps) {
   )
 }
 
-function BrowseView({ type, source, src, fav, onAdd, onOpen }: ViewProps & { type: IptvType }) {
+function SavedView({ src, lib, onAdd, onOpen, onResume }: ViewProps) {
+  const [tab, setTab] = useState<IptvType | ''>('')
+  const types = (['MOVIE', 'SERIES', 'LIVE'] as const).filter((t) => !tab || t === tab)
+  const count = (t: IptvType) => lib.saved.filter((it) => it.type === t).length
+  return (
+    <div>
+      <h1 className="mb-1 text-3xl font-extrabold tracking-tight md:text-4xl">Salvos</h1>
+      <p className="mb-5 text-sm text-zinc-400">O que você começou a assistir e os filmes, séries e canais que você salvou.</p>
+      <SourceBar src={src} onAdd={onAdd} />
+
+      {lib.resume.length > 0 && (
+        <section className="mb-10">
+          <h2 className="mb-4 text-xl font-bold tracking-tight md:text-2xl">Continuar assistindo</h2>
+          <div className={`grid gap-4 ${GRID.MOVIE}`}>
+            {lib.resume.map((r) => <ResumeCard key={itemKey(r.item)} r={r} fluid onOpen={() => onResume(r)} onRemove={() => lib.forget(r)} />)}
+          </div>
+        </section>
+      )}
+
+      <div className="no-scrollbar mb-6 flex gap-2 overflow-x-auto pb-1">
+        {([['', 'Todos', lib.saved.length], ['MOVIE', 'Filmes', count('MOVIE')], ['SERIES', 'Séries', count('SERIES')], ['LIVE', 'Canais', count('LIVE')]] as const).map(([t, label, n]) => (
+          <button key={label} onClick={() => setTab(t)}
+            className={`shrink-0 rounded-full border px-4 py-1.5 text-xs font-semibold transition ${tab === t ? 'border-accent-500 bg-accent-600 text-white' : 'border-line text-zinc-300 hover:border-accent-500/60'}`}>
+            {label} <span className="opacity-60">{n}</span>
+          </button>
+        ))}
+      </div>
+
+      {types.map((t) => {
+        const items = lib.saved.filter((it) => it.type === t)
+        if (!items.length) return null
+        return (
+          <section key={t} className="mb-10">
+            <h2 className="mb-4 text-xl font-bold tracking-tight md:text-2xl">{TYPE_LABEL[t]}</h2>
+            <div className={`grid gap-4 ${GRID[t]}`}>
+              {items.map((it) => <ItemCard key={itemKey(it)} it={it} fluid onOpen={() => onOpen(it, items)} fav onFav={() => lib.toggle(it)} />)}
+            </div>
+          </section>
+        )
+      })}
+      {types.every((t) => count(t) === 0) && (
+        <p className="flex items-center justify-center gap-2 py-12 text-center text-zinc-500">
+          <Heart size={16} />Nada salvo ainda. Toque no coração de um filme, série ou canal para salvar.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function BrowseView({ type, source, src, lib, onAdd, onOpen }: ViewProps & { type: IptvType }) {
   const [params, setParams] = useSearchParams()
   const group = params.get('group') ?? ''
   const [q, setQ] = useState('')
@@ -435,8 +602,8 @@ function BrowseView({ type, source, src, fav, onAdd, onOpen }: ViewProps & { typ
       </div>
 
       {error && <div className="mb-4"><Notice text={error} /></div>}
-      <div className={`grid gap-4 ${type === 'LIVE' ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5' : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7'}`}>
-        {items.map((it) => <ItemCard key={it.id} it={it} fluid onOpen={() => onOpen(it, items)} fav={fav.has(source, it)} onFav={() => fav.toggle(source, it)} />)}
+      <div className={`grid gap-4 ${GRID[type]}`}>
+        {items.map((it) => <ItemCard key={it.id} it={it} fluid onOpen={() => onOpen(it, items)} fav={lib.has(it)} onFav={() => lib.toggle(it)} />)}
         {loading && items.length === 0 && Array.from({ length: 14 }).map((_, i) => <PosterSkeleton key={i} fluid />)}
       </div>
       {!loading && items.length === 0 && !error && (

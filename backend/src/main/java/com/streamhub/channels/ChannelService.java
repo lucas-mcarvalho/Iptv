@@ -54,6 +54,8 @@ public class ChannelService {
     public static final int DEFAULT_MAX_LIST_MB = 48;
     public static final int MIN_MAX_LIST_MB = 1;
     public static final int MAX_MAX_LIST_MB = 200;
+    public static final String MIN_LIST_KEY = "channels.minListKb";
+    public static final int DEFAULT_MIN_LIST_KB = 0;
 
     private final ChannelSourceRepository repo;
     private final AppSettingsService settings;
@@ -80,11 +82,23 @@ public class ChannelService {
         return Math.max(MIN_MAX_LIST_MB, Math.min(MAX_MAX_LIST_MB, settings.getInt(MAX_LIST_KEY, DEFAULT_MAX_LIST_MB)));
     }
 
-    public void setMaxListMb(int mb) {
-        if (mb < MIN_MAX_LIST_MB || mb > MAX_MAX_LIST_MB) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "O limite deve ficar entre " + MIN_MAX_LIST_MB + " e " + MAX_MAX_LIST_MB + " MB");
+    /** Tamanho mínimo da lista em KB (0 = sem mínimo). Respostas menores costumam ser páginas de erro do painel. */
+    public int minListKb() {
+        return Math.max(0, Math.min(maxListMb() * 1024 - 1, settings.getInt(MIN_LIST_KEY, DEFAULT_MIN_LIST_KB)));
+    }
+
+    /** Ajusta os dois limites juntos (o par é validado: o mínimo fica abaixo do máximo). `null` mantém o valor atual. */
+    public void setListLimits(Integer minKb, Integer maxMb) {
+        int max = maxMb != null ? maxMb : maxListMb();
+        int min = minKb != null ? minKb : minListKb();
+        if (max < MIN_MAX_LIST_MB || max > MAX_MAX_LIST_MB) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "O máximo deve ficar entre " + MIN_MAX_LIST_MB + " e " + MAX_MAX_LIST_MB + " MB");
         }
-        settings.setInt(MAX_LIST_KEY, mb);
+        if (min < 0 || min >= max * 1024) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "O mínimo deve ficar entre 0 KB e o máximo (" + max + " MB)");
+        }
+        settings.setInt(MAX_LIST_KEY, max);
+        settings.setInt(MIN_LIST_KEY, min);
         cache.clear(); // listas antes recusadas por tamanho podem agora ser carregadas
     }
 
@@ -133,7 +147,7 @@ public class ChannelService {
         ChannelSource src = repo.findById(sourceId).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
         Cached c = cache.get(sourceId);
         if (c == null || c.expires() < System.currentTimeMillis()) {
-            String text = new String(fetch(URI.create(src.getUrl()), maxListMb() * 1024 * 1024), StandardCharsets.UTF_8);
+            String text = new String(fetch(URI.create(src.getUrl()), minListKb() * 1024, maxListMb() * 1024 * 1024), StandardCharsets.UTF_8);
             c = new Cached(M3uParser.parse(text), System.currentTimeMillis() + 3600_000);
             cache.put(sourceId, c);
         }
@@ -147,12 +161,16 @@ public class ChannelService {
 
     static boolean isHls(String url) { return url.toLowerCase().contains(".m3u8"); }
 
-    private byte[] fetch(URI uri, int limit) {
+    private byte[] fetch(URI uri, int min, int limit) {
         try {
             HttpResponse<InputStream> r = open(uri);
             try (InputStream in = r.body()) {
                 byte[] data = in.readNBytes(limit + 1);
                 if (data.length > limit) throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_BIG", "Lista grande demais (limite atual: " + limit / (1024 * 1024) + " MB).");
+                if (data.length < min) {
+                    throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_SMALL", "Lista pequena demais (" + data.length / 1024 + " KB; mínimo atual: " + min / 1024
+                        + " KB). O painel pode ter devolvido uma página de erro.");
+                }
                 return data;
             }
         } catch (IOException e) {

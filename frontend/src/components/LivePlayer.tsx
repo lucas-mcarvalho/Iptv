@@ -20,12 +20,16 @@ function parseTime(txt: string): number | undefined {
 
 const coarse = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
 
-export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext }: {
+export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext, startAt, onProgress }: {
   channel: Channel
   favorite: boolean
   onFavorite: () => void
   onPrev?: () => void
   onNext?: () => void
+  /** Segundo em que filmes e episódios começam (continuar de onde parou). */
+  startAt?: number
+  /** Onde o vídeo parou: chamado a cada 15 s tocando, ao pausar, no fim e ao trocar/fechar. */
+  onProgress?: (channel: Channel, position: number, duration: number) => void
 }) {
   const box = useRef<HTMLDivElement>(null)
   const video = useRef<HTMLVideoElement>(null)
@@ -53,6 +57,10 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const expanded = fs || fake
 
   menuOpen.current = menu
+  const startRef = useRef(startAt)
+  startRef.current = startAt
+  const progressRef = useRef(onProgress)
+  progressRef.current = onProgress
 
   const poke = useCallback(() => {
     setShowUi(true)
@@ -66,6 +74,9 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     if (!v) return
     setErr(undefined); setLoading(true); setLevels([]); setLevel(-1); setVod(channel.direct && !channel.hls); setCur(0); setDur(0); setGoto(null)
     let h: Hls | undefined
+    const at = startRef.current
+    const seekStart = () => { if (at && at > 0 && isFinite(v.duration)) v.currentTime = Math.max(0, Math.min(at, v.duration - 5)) }
+    v.addEventListener('loadedmetadata', seekStart, { once: true })
     // se nada tocar em 25 s, avisa em vez de ficar girando para sempre
     const watchdog = window.setTimeout(() => { if (v.readyState < 3) setErr('Este canal demorou demais para responder.') }, 25000)
     if (channel.direct && !channel.hls) {
@@ -105,10 +116,33 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     }
     return () => {
       window.clearTimeout(watchdog)
+      v.removeEventListener('loadedmetadata', seekStart)
       h?.destroy(); hls.current = undefined
       v.onerror = null; v.removeAttribute('src'); v.load()
     }
   }, [channel.playUrl, channel.direct, channel.hls, tries])
+
+  // posição de filmes e séries (vídeo com duração definida); o canal vai junto porque, ao trocar, o aviso é do anterior
+  useEffect(() => {
+    const v = video.current
+    if (!v) return
+    const ch = channel
+    let t = 0, d = 0
+    const track = () => { if (isFinite(v.duration) && v.duration > 0) { t = v.currentTime; d = v.duration } }
+    const report = () => { if (d > 0 && t > 0) progressRef.current?.(ch, t, d) }
+    const ended = () => { track(); t = d; report() }
+    const timer = window.setInterval(() => { if (!v.paused) report() }, 15000)
+    v.addEventListener('timeupdate', track)
+    v.addEventListener('pause', report)
+    v.addEventListener('ended', ended)
+    return () => {
+      window.clearInterval(timer)
+      v.removeEventListener('timeupdate', track)
+      v.removeEventListener('pause', report)
+      v.removeEventListener('ended', ended)
+      report()
+    }
+  }, [channel])
 
   useEffect(() => { if (video.current) { video.current.volume = volume; video.current.muted = muted } }, [volume, muted, channel.playUrl])
   useEffect(() => { poke(); return () => window.clearTimeout(hideTimer.current) }, [channel.playUrl, poke])

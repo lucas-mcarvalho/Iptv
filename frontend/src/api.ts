@@ -133,5 +133,9 @@ export type IptvHome = { live: number; movies: number; series: number; rows: Ipt
 export type IptvPage = { total: number; items: IptvItem[]; groups: { name: string; count: number }[] }
 export type IptvEpisode = { id: string; season: number; episode: number; title: string; playUrl: string; hls: boolean; direct: boolean }
 export type IptvShow = { id: string; name: string; poster?: string; group: string; episodes: IptvEpisode[] }
+/** "Continuar assistindo": `episode` (séries) é onde parou; vem nulo se o episódio saiu da lista. */
+export type IptvResume = { item: IptvItem; episode?: IptvEpisode | null; episodeTitle?: string; position: number; duration: number }
+/** Limites de tamanho das listas; `minMb`/`maxMb` são a faixa permitida para `maxListMb`. */
+export type ListLimits = { minListKb: number; maxListMb: number; minMb: number; maxMb: number; defaultMb: number }
 
 export const GENRE_ORDER = ['Desenho', 'Filmes', 'Séries', 'Esportes', 'Notícias', 'Música', 'Documentários', 'Entretenimento', 'Religioso', 'Educação', 'Culinária', 'Compras', 'Outros']

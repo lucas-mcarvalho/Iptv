@@ -27,18 +27,19 @@ public class ChannelController {
 
     public ChannelController(ChannelService service) { this.service = service; }
 
-    public record Limits(int maxListMb, int minMb, int maxMb, int defaultMb) {}
+    /** `minListKb`: tamanho mínimo da lista (0 = sem mínimo); `maxListMb`: tamanho máximo; os demais são a faixa permitida para o máximo. */
+    public record Limits(int minListKb, int maxListMb, int minMb, int maxMb, int defaultMb) {}
 
-    public record SetLimit(int maxListMb) {}
+    public record SetLimit(Integer minListKb, Integer maxListMb) {}
 
     @GetMapping("/settings")
     public Limits limits() {
-        return new Limits(service.maxListMb(), ChannelService.MIN_MAX_LIST_MB, ChannelService.MAX_MAX_LIST_MB, ChannelService.DEFAULT_MAX_LIST_MB);
+        return new Limits(service.minListKb(), service.maxListMb(), ChannelService.MIN_MAX_LIST_MB, ChannelService.MAX_MAX_LIST_MB, ChannelService.DEFAULT_MAX_LIST_MB);
     }
 
     @PutMapping("/settings")
     public Limits setLimits(@RequestBody SetLimit req) {
-        service.setMaxListMb(req.maxListMb());
+        service.setListLimits(req.minListKb(), req.maxListMb());
         return limits();
     }
 

@@ -66,6 +66,35 @@ public class IptvService {
         return new Item(s.key(), "SERIES", s.name(), s.poster(), s.group(), IptvCatalog.year(s.name()), null, false, false, s.episodes().size());
     }
 
+    /**
+     * Item atual da lista para algo guardado antes (salvos, continuar assistindo). Séries são achadas pela chave; filmes e
+     * canais pelo índice e, se a lista mudou e o índice aponta para outro item, pelo nome. `null` se saiu da lista.
+     */
+    Item resolve(long sourceId, String type, String id, String name) {
+        IptvCatalog.Index idx = index(sourceId);
+        if ("SERIES".equals(type)) {
+            IptvCatalog.Show s = idx.byKey().get(id);
+            return s == null ? null : showItem(s);
+        }
+        boolean live = "LIVE".equals(type);
+        List<Integer> list = live ? idx.live() : idx.movies();
+        try {
+            int at = Integer.parseInt(id);
+            if (at >= 0 && at < idx.entries().size() && title(idx, at, live).equals(name) && list.contains(at)) return entryItem(sourceId, idx, at, type);
+        } catch (NumberFormatException e) {
+            // id antigo/inválido: procura pelo nome
+        }
+        for (int i : list) {
+            if (title(idx, i, live).equals(name)) return entryItem(sourceId, idx, i, type);
+        }
+        return null;
+    }
+
+    private static String title(IptvCatalog.Index idx, int i, boolean live) {
+        String n = idx.entries().get(i).name();
+        return live ? n : cleanTitle(n);
+    }
+
     /** "Filme (2023)" → "Filme"; o ano vai num campo próprio. */
     static String cleanTitle(String name) {
         String t = name.replaceAll("\\s*[(\\[](?:19|20)\\d{2}[)\\]]\\s*$", "").trim();
