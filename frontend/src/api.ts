@@ -120,7 +120,8 @@ export const progressOf = (id: string) => {
 
 export type DownloadFile = { index: number; name: string; size: number; progress: number; selected: boolean }
 
-export type ChannelSource = { id: number; name: string; origin?: string; url: string; builtin: boolean; position: number }
+export type SourceKind = 'M3U' | 'TEXT' | 'STALKER'
+export type ChannelSource = { id: number; name: string; origin?: string; url?: string; builtin: boolean; position: number; kind?: SourceKind }
 export type Channel = { id: number; name: string; logo?: string; group: string; genres: string[]; hls: boolean; direct: boolean; playUrl: string }
 
 export type IptvType = 'MOVIE' | 'SERIES' | 'LIVE'
@@ -135,6 +136,18 @@ export type IptvEpisode = { id: string; season: number; episode: number; title: 
 export type IptvShow = { id: string; name: string; poster?: string; group: string; episodes: IptvEpisode[] }
 /** "Continuar assistindo": `episode` (séries) é onde parou; vem nulo se o episódio saiu da lista. */
 export type IptvResume = { item: IptvItem; episode?: IptvEpisode | null; episodeTitle?: string; position: number; duration: number }
+/** Versão do mesmo título na lista (ex.: 4K, Legendado). Em séries, `id` é a chave da série e `episodes` a contagem. */
+export type IptvVersion = { id: string; name: string; audio?: string; quality: string[]; playUrl?: string; hls: boolean; direct: boolean; episodes?: number }
+export type IptvPerson = { name: string; role?: string; photo?: string }
+/** Informações do TMDB. */
+export type IptvInfo = {
+  type: 'movie' | 'tv'; tmdbId: number; title: string; originalTitle?: string; overview?: string; year?: number; genres: string[]
+  runtime?: number; rating?: number; poster?: string; backdrop?: string; directors: IptvPerson[]; cast: IptvPerson[]; seasons?: number; episodes?: number
+}
+export type IptvDetails = {
+  type: IptvType; id: string; title: string; year?: number; versions: IptvVersion[]; info?: IptvInfo | null; metadata: boolean; metadataError?: string | null
+}
+export type TmdbStatus = { configured: boolean; fromEnv: boolean }
 /** Limites de tamanho das listas; `minMb`/`maxMb` são a faixa permitida para `maxListMb`. */
 export type ListLimits = { minListKb: number; maxListMb: number; minMb: number; maxMb: number; defaultMb: number }
 

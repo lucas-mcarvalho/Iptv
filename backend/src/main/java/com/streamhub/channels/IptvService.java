@@ -10,6 +10,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import com.streamhub.config.ApiException;
+import com.streamhub.metadata.TmdbClient;
 
 /** Modo IPTV: catálogo de filmes, séries e canais montado a partir das listas M3U da seção "IPTV". */
 @Service
@@ -30,17 +31,29 @@ public class IptvService {
 
     public record ShowView(String id, String name, String poster, String group, List<EpisodeView> episodes) {}
 
+    /** Uma versão do mesmo título na lista (ex.: "4K · HDR", "Legendado"). Séries: `id` é a chave e `episodes` a contagem. */
+    public record Version(String id, String name, String audio, List<String> quality, String playUrl, boolean hls, boolean direct, Integer episodes) {}
+
+    /**
+     * Detalhes ao abrir um filme ou série: versões disponíveis na lista e, se houver chave do TMDB, sinopse, direção e
+     * elenco (`info`). `metadata` diz se o TMDB está configurado; `metadataError` explica uma falha na busca.
+     */
+    public record Details(String type, String id, String title, Integer year, List<Version> versions, TmdbClient.Info info,
+                          boolean metadata, String metadataError) {}
+
     private static final int ROW_ITEMS = 20;
     private static final int MAX_ROWS_PER_TYPE = 10;
     private static final int MAX_PAGE = 200;
 
     private final ChannelService channels;
     private final ChannelSourceRepository repo;
+    private final TmdbClient tmdb;
     private final ConcurrentHashMap<Long, IptvCatalog.Index> indexes = new ConcurrentHashMap<>();
 
-    public IptvService(ChannelService channels, ChannelSourceRepository repo) {
+    public IptvService(ChannelService channels, ChannelSourceRepository repo, TmdbClient tmdb) {
         this.channels = channels;
         this.repo = repo;
+        this.tmdb = tmdb;
     }
 
     private IptvCatalog.Index index(long sourceId) {
@@ -178,5 +191,54 @@ public class IptvService {
                 ChannelService.isHls(url), ChannelService.isDirectVideo(url));
         }).toList();
         return new ShowView(s.key(), s.name(), s.poster(), s.group(), eps);
+    }
+
+    public Details details(long sourceId, String type, String id) {
+        IptvCatalog.Index idx = index(sourceId);
+        String title;
+        Integer year;
+        List<Version> versions;
+        if ("SERIES".equals(type)) {
+            IptvCatalog.Show s = idx.byKey().get(id);
+            if (s == null) throw new ApiException(HttpStatus.NOT_FOUND, "NO_SERIES", "Série não encontrada (a lista pode ter mudado)");
+            IptvCatalog.Tags t = IptvCatalog.tags(s.name());
+            title = t.base();
+            year = IptvCatalog.year(s.name());
+            versions = idx.showVersions().getOrDefault(IptvCatalog.key(title), List.of(s)).stream().map(v -> {
+                IptvCatalog.Tags vt = IptvCatalog.tags(v.name());
+                return new Version(v.key(), v.name(), vt.audio(), vt.quality(), null, false, false, v.episodes().size());
+            }).toList();
+        } else if ("MOVIE".equals(type)) {
+            int i = movieIndex(idx, id);
+            String name = idx.entries().get(i).name();
+            IptvCatalog.Tags t = IptvCatalog.tags(name);
+            title = t.base();
+            year = IptvCatalog.year(name);
+            versions = idx.movieVersions().getOrDefault(IptvCatalog.key(title), List.of(i)).stream().map(v -> {
+                Item it = entryItem(sourceId, idx, v, "MOVIE");
+                IptvCatalog.Tags vt = IptvCatalog.tags(idx.entries().get(v).name());
+                return new Version(it.id(), it.name(), vt.audio(), vt.quality(), it.playUrl(), it.hls(), it.direct(), null);
+            }).toList();
+        } else {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Tipo inválido");
+        }
+        TmdbClient.Info info = null;
+        String error = null;
+        try {
+            info = tmdb.find("SERIES".equals(type) ? "tv" : "movie", title, year).orElse(null);
+        } catch (ApiException e) {
+            error = e.getMessage();
+        }
+        return new Details(type, id, title, year, versions, info, tmdb.configured(), error);
+    }
+
+    private static int movieIndex(IptvCatalog.Index idx, String id) {
+        try {
+            int i = Integer.parseInt(id);
+            if (i >= 0 && i < idx.entries().size() && IptvCatalog.classify(idx.entries().get(i)) == IptvCatalog.Type.MOVIE) return i;
+        } catch (NumberFormatException e) {
+            // cai no erro abaixo
+        }
+        throw new ApiException(HttpStatus.NOT_FOUND, "NO_MOVIE", "Filme não encontrado (a lista pode ter mudado)");
     }
 }

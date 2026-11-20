@@ -108,14 +108,39 @@ public class ChannelService {
 
     static String normalizeSection(String section) { return "IPTV".equalsIgnoreCase(section) ? "IPTV" : "TV"; }
 
-    public ChannelSource addSource(String name, String url, String origin, String section) {
+    public ChannelSource addSource(String name, String url, String origin, String section) { return addSource(name, url, origin, section, "M3U", null, null); }
+
+    /** `kind`: M3U (link), TEXT (lista colada em `content`) ou STALKER (portal em `url` + `mac`). */
+    public ChannelSource addSource(String name, String url, String origin, String section, String kind, String mac, String content) {
         if (name == null || name.isBlank()) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Informe um nome");
-        if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "A URL da lista precisa começar com http:// ou https://");
-        }
+        String k = kind == null || kind.isBlank() ? "M3U" : kind.trim().toUpperCase();
+        if (!List.of("M3U", "TEXT", "STALKER").contains(k)) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Tipo de lista inválido");
+        url = url == null ? null : url.trim();
         ChannelSource s = new ChannelSource();
+        if (k.equals("TEXT")) {
+            if (content == null || content.isBlank()) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Cole o conteúdo da lista");
+            if (content.length() > maxListMb() * 1024 * 1024) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "TOO_BIG", "Lista grande demais (limite atual: " + maxListMb() + " MB).");
+            }
+            if (M3uParser.parse(content).isEmpty()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "EMPTY_LIST", "Nenhum canal, filme ou episódio com endereço http(s) foi encontrado no texto");
+            }
+            s.setContent(content);
+            url = null;
+        } else {
+            if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION",
+                    k.equals("STALKER") ? "O portal precisa começar com http:// ou https://" : "A URL precisa começar com http:// ou https://");
+            }
+            if (k.equals("STALKER")) {
+                String m = Stalker.normalizeMac(mac);
+                if (!Stalker.MAC.matcher(m).matches()) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "MAC inválido (formato 00:1A:79:XX:XX:XX)");
+                s.setMac(m);
+            }
+        }
+        s.setKind(k);
         s.setName(name.trim());
-        s.setUrl(url.trim());
+        s.setUrl(url);
         if (origin != null && !origin.isBlank()) s.setOrigin(origin.trim());
         s.setSection(normalizeSection(section));
         s.setPosition(100 + (int) repo.count());
@@ -127,6 +152,7 @@ public class ChannelService {
         if (s.isBuiltin()) throw new ApiException(HttpStatus.BAD_REQUEST, "BUILTIN", "Listas padrão não podem ser removidas");
         repo.delete(s);
         cache.remove(id);
+        resolved.keySet().removeIf(k -> k.startsWith(id + ":"));
     }
 
     // ---------- canais ----------
@@ -142,16 +168,73 @@ public class ChannelService {
         return out;
     }
 
-    /** Itens da lista (em cache por 1 h). A mesma instância é devolvida enquanto o cache vale. */
+    /** Itens da lista (em cache por 1 h; portais Stalker por 6 h). A mesma instância é devolvida enquanto o cache vale. */
     List<M3uParser.Entry> entries(long sourceId) {
-        ChannelSource src = repo.findById(sourceId).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
+        ChannelSource src = source(sourceId);
         Cached c = cache.get(sourceId);
         if (c == null || c.expires() < System.currentTimeMillis()) {
-            String text = new String(fetch(URI.create(src.getUrl()), minListKb() * 1024, maxListMb() * 1024 * 1024), StandardCharsets.UTF_8);
-            c = new Cached(M3uParser.parse(text), System.currentTimeMillis() + 3600_000);
+            String kind = src.getKind() == null ? "M3U" : src.getKind();
+            List<M3uParser.Entry> list = switch (kind) {
+                case "TEXT" -> M3uParser.parse(src.getContent() == null ? "" : src.getContent());
+                case "STALKER" -> stalkerEntries(src);
+                default -> linkEntries(src);
+            };
+            c = new Cached(List.copyOf(list), System.currentTimeMillis() + ("STALKER".equals(kind) ? 6 : 1) * 3600_000L);
             cache.put(sourceId, c);
         }
         return c.entries();
+    }
+
+    private ChannelSource source(long sourceId) {
+        return repo.findById(sourceId).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
+    }
+
+    private static final Pattern VIDEO_PATH = Pattern.compile("\\.(mp4|m4v|mkv|webm|avi|mov)$", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern STREAM_LINK = Pattern.compile("(/live/.*|/(master|index|playlist|chunklist)[^/]*)\\.m3u8$", Pattern.CASE_INSENSITIVE);
+
+    /** Link: lista M3U, playlist HLS de um canal só (.m3u8 direto) ou arquivo de vídeo. */
+    private List<M3uParser.Entry> linkEntries(ChannelSource src) {
+        String url = src.getUrl();
+        if (VIDEO_PATH.matcher(url.split("[?#]", 2)[0]).find()) return List.of(new M3uParser.Entry(src.getName(), null, "Filmes", url));
+        byte[] data;
+        try {
+            data = fetch(URI.create(url), maxListMb() * 1024 * 1024);
+        } catch (ApiException e) {
+            // link de um canal (…/live/…/master.m3u8) com o servidor instável: vira o canal; o player tenta de novo ao abrir
+            if (STREAM_LINK.matcher(url.split("[?#]", 2)[0]).find()) return List.of(new M3uParser.Entry(src.getName(), null, "Canais", url));
+            throw e;
+        }
+        String text = new String(data, StandardCharsets.UTF_8);
+        if (M3uParser.isHlsPlaylist(text)) return List.of(new M3uParser.Entry(src.getName(), null, "Canais", url));
+        int min = minListKb() * 1024;
+        if (data.length < min) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_SMALL", "Lista pequena demais (" + data.length / 1024 + " KB; mínimo atual: " + min / 1024
+                + " KB). O painel pode ter devolvido uma página de erro.");
+        }
+        return M3uParser.parse(text);
+    }
+
+    private List<M3uParser.Entry> stalkerEntries(ChannelSource src) {
+        List<M3uParser.Entry> out = new ArrayList<>();
+        try {
+            Stalker.walk(this::getText, src.getUrl(), src.getMac(), out::add);
+        } catch (IOException e) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "PORTAL_FAILED", e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "INTERRUPTED", "Interrompido");
+        }
+        return out;
+    }
+
+    /** GET com cabeçalhos próprios (portal Stalker), passando pela mesma checagem de rede local. */
+    String getText(String url, Map<String, String> headers) throws IOException, InterruptedException {
+        HttpResponse<InputStream> r = open(URI.create(url), null, headers);
+        try (InputStream in = r.body()) {
+            if (r.statusCode() >= 400) throw new IOException("portal respondeu " + r.statusCode());
+            return new String(in.readNBytes(MAX_PLAYLIST_BYTES), StandardCharsets.UTF_8);
+        }
     }
 
     /** Endereço assinado do proxy para o item `index` da lista. */
@@ -159,18 +242,15 @@ public class ChannelService {
         return "/api/channels/play/" + sourceId + "/" + index + "?t=" + sign("entry:" + sourceId + ":" + index);
     }
 
-    static boolean isHls(String url) { return url.toLowerCase().contains(".m3u8"); }
+    static boolean isHls(String url) { return url.startsWith(Stalker.ITV) || url.toLowerCase().contains(".m3u8"); }
 
-    private byte[] fetch(URI uri, int min, int limit) {
+    private byte[] fetch(URI uri, int limit) {
         try {
             HttpResponse<InputStream> r = open(uri);
             try (InputStream in = r.body()) {
                 byte[] data = in.readNBytes(limit + 1);
+                if (r.statusCode() >= 400) throw new ApiException(HttpStatus.BAD_GATEWAY, "FETCH_FAILED", "O servidor da lista respondeu " + r.statusCode());
                 if (data.length > limit) throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_BIG", "Lista grande demais (limite atual: " + limit / (1024 * 1024) + " MB).");
-                if (data.length < min) {
-                    throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_SMALL", "Lista pequena demais (" + data.length / 1024 + " KB; mínimo atual: " + min / 1024
-                        + " KB). O painel pode ter devolvido uma página de erro.");
-                }
                 return data;
             }
         } catch (IOException e) {
@@ -184,21 +264,25 @@ public class ChannelService {
     // ---------- proxy de reprodução ----------
 
     /** Abre a URL seguindo redirecionamentos manualmente, validando cada destino contra SSRF. */
-    private HttpResponse<InputStream> open(URI start) throws IOException, InterruptedException { return open(start, null); }
+    private HttpResponse<InputStream> open(URI start) throws IOException, InterruptedException { return open(start, null, Map.of()); }
+
+    private HttpResponse<InputStream> open(URI start, String range) throws IOException, InterruptedException { return open(start, range, Map.of()); }
 
     /** Vídeo que a tag &lt;video&gt; toca sem hls.js (filmes e séries das listas). */
     static boolean isDirectVideo(String url) {
         String path = url.split("[?#]", 2)[0].toLowerCase(); // sem URI.create: uma URL malformada não derruba a lista toda
         // MKV: Chrome/Edge tocam quando o vídeo é H.264/VP9 e o áudio AAC/Opus (comum nas listas IPTV)
+        if (url.startsWith(Stalker.VOD)) return true;
         return path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".webm") || path.endsWith(".mkv");
     }
 
-    private HttpResponse<InputStream> open(URI start, String range) throws IOException, InterruptedException {
+    private HttpResponse<InputStream> open(URI start, String range, Map<String, String> extra) throws IOException, InterruptedException {
         URI uri = start;
         for (int hop = 0; hop < 5; hop++) {
             assertPublic(uri);
             HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(25))
-                .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) StreamHub").header("Accept-Encoding", "identity");
+                .header("User-Agent", extra.getOrDefault("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) StreamHub")).header("Accept-Encoding", "identity");
+            extra.forEach((k, v) -> { if (!k.equals("User-Agent")) b.header(k, v); });
             if (range != null) b.header("Range", range);
             HttpRequest req = b.GET().build();
             HttpResponse<InputStream> r = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
@@ -233,10 +317,39 @@ public class ChannelService {
         if (!MessageDigest.isEqual(sign("entry:" + sourceId + ":" + index).getBytes(StandardCharsets.UTF_8), token.getBytes(StandardCharsets.UTF_8))) {
             throw new ApiException(HttpStatus.FORBIDDEN, "BAD_TOKEN", "Assinatura inválida");
         }
-        channels(sourceId); // garante a lista em cache
-        List<M3uParser.Entry> entries = cache.get(sourceId).entries();
+        // Abrir um item só precisa das entradas em cache; montar o catálogo inteiro aqui
+        // recalculava gêneros e assinaturas de todos os itens a cada reprodução.
+        List<M3uParser.Entry> entries = entries(sourceId);
         if (index < 0 || index >= entries.size()) throw new ApiException(HttpStatus.NOT_FOUND, "NO_CHANNEL", "Canal não encontrado");
-        return proxyUrl(entries.get(index).url(), range);
+        String url = entries.get(index).url();
+        if (url.startsWith("stalker://")) url = resolveStalker(sourceId, index, url);
+        return proxyUrl(url, range);
+    }
+
+    /** Links resolvidos de portais Stalker (o vídeo pede várias faixas de bytes; não vale um create_link por pedido). */
+    private record Resolved(String url, long expires) {}
+
+    private final ConcurrentHashMap<String, Resolved> resolved = new ConcurrentHashMap<>();
+
+    private String resolveStalker(long sourceId, int index, String url) {
+        String key = sourceId + ":" + index;
+        Resolved r = resolved.get(key);
+        if (r != null && r.expires() > System.currentTimeMillis()) return r.url();
+        ChannelSource src = source(sourceId);
+        Stalker.Ref ref = Stalker.parse(url);
+        try {
+            String link = Stalker.createLink(this::getText, src.getUrl(), src.getMac(), ref.type(), ref.cmd());
+            // canais: o player do navegador toca HLS; os portais costumam servir o mesmo canal em m3u8
+            if (ref.type().equals("itv")) link = M3uParser.toHls(link.replace("extension=ts", "extension=m3u8"));
+            if (resolved.size() > 5000) resolved.clear();
+            resolved.put(key, new Resolved(link, System.currentTimeMillis() + 5 * 60_000));
+            return link;
+        } catch (IOException e) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "CHANNEL_DOWN", "Portal: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "INTERRUPTED", "Interrompido");
+        }
     }
 
     /** Itens reescritos das playlists (sub-playlists, segmentos, chaves). */

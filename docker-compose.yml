@@ -26,6 +26,7 @@ services:
       APP_ADMIN_USER: ${APP_ADMIN_USER:-admin}
       APP_ADMIN_PASSWORD: ${APP_ADMIN_PASSWORD:-admin}
       APP_SECRET: ${APP_SECRET:-change-me-in-production}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
       APP_CORS_ORIGINS: http://localhost:${FRONTEND_PORT:-5174}
     ports:
       - "${BACKEND_PORT:-8082}:8080"

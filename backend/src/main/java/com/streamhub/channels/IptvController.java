@@ -33,6 +33,11 @@ public class IptvController {
         return service.items(source, type, group, q, offset, limit);
     }
 
+    @GetMapping("/{source}/details")
+    public IptvService.Details details(@PathVariable long source, @RequestParam String type, @RequestParam String id) {
+        return service.details(source, type, id);
+    }
+
     @GetMapping("/{source}/series")
     public IptvService.ShowView series(@PathVariable long source, @RequestParam String key) { return service.show(source, key); }
 

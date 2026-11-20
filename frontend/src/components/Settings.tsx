@@ -1,10 +1,48 @@
 import { useEffect, useState } from 'react'
-import { api, type ListLimits } from '../api'
+import { api, type ListLimits, type TmdbStatus } from '../api'
 import { useAsync } from '../hooks'
 import { useToast } from './Toast'
 import { btn, btnGhost, input, Modal, Notice, Spinner } from './ui'
 
-/** Configurações: tamanho mínimo e máximo aceitos ao baixar uma lista IPTV. */
+/** Chave do TMDB: sinopse, direção e elenco nos detalhes de filmes e séries. */
+function TmdbKey() {
+  const toast = useToast()
+  const { data, setData } = useAsync(() => api<TmdbStatus>('/metadata/tmdb'), [])
+  const [key, setKey] = useState('')
+  const [busy, setBusy] = useState(false)
+  const save = async (value: string) => {
+    setBusy(true)
+    try {
+      setData(await api<TmdbStatus>('/metadata/tmdb', { method: 'PUT', json: { key: value } }))
+      setKey('')
+      toast(value ? 'Chave do TMDB salva' : 'Chave do TMDB removida')
+    } catch (e) { toast((e as Error).message, 'err') }
+    finally { setBusy(false) }
+  }
+  return (
+    <div className="mt-6 border-t border-line pt-5">
+      <h3 className="mb-1 text-sm font-semibold">Informações dos filmes e séries</h3>
+      <p className="mb-3 text-xs text-zinc-400">
+        A sinopse, a direção e o elenco vêm do TMDB. Crie uma conta gratuita em{' '}
+        <a className="text-accent-400 hover:underline" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noreferrer">themoviedb.org</a>{' '}
+        e cole a chave da API (v3) ou o token de leitura (v4).
+      </p>
+      {data && (
+        <p className={`mb-3 text-xs ${data.configured ? 'text-emerald-400' : 'text-zinc-500'}`}>
+          {data.configured ? (data.fromEnv ? 'Configurada pela variável TMDB_API_KEY.' : 'Chave configurada.') : 'Nenhuma chave configurada.'}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <input className={input + ' min-w-0 flex-1'} type="password" autoComplete="off" placeholder={data?.configured ? 'Nova chave (opcional)' : 'Chave do TMDB'}
+          value={key} onChange={(e) => setKey(e.target.value)} />
+        <button className={btn} disabled={busy || !key.trim()} onClick={() => save(key.trim())}>{busy ? 'Verificando…' : 'Salvar chave'}</button>
+        {data?.configured && !data.fromEnv && <button className={btnGhost} disabled={busy} onClick={() => save('')}>Remover</button>}
+      </div>
+    </div>
+  )
+}
+
+/** Configurações: tamanho mínimo e máximo aceitos ao baixar uma lista IPTV e a chave do TMDB. */
 export default function Settings({ onClose }: { onClose: () => void }) {
   const toast = useToast()
   const { data, loading, error } = useAsync(() => api<ListLimits>('/channels/settings'), [])
@@ -58,6 +96,7 @@ export default function Settings({ onClose }: { onClose: () => void }) {
           </div>
         </>
       )}
+      <TmdbKey />
     </Modal>
   )
 }
