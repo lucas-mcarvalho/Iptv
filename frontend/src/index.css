@@ -44,3 +44,15 @@ body {
 @media (pointer: coarse) {
   input[type='range'].seek { height: 28px; }
 }
+
+/* legendas no player: fundo escuro para ler sobre qualquer imagem */
+video::cue {
+  background: rgb(0 0 0 / 0.65);
+  color: #fff;
+  font-size: 1.05em;
+  line-height: 1.35;
+}
+
+/* com os controles visíveis, a legenda sobe para não ficar atrás deles (Chrome/Edge/Android) */
+video::-webkit-media-text-track-container { transition: transform 0.2s ease; }
+.cc-raise video::-webkit-media-text-track-container { transform: translateY(-5.5rem); }

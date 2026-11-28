@@ -26,4 +26,11 @@ public class ChannelSource {
     private int position = 100;
     /** "TV" (página TV ao vivo) ou "IPTV" (modo IPTV: filmes, séries e canais). */
     private String section = "TV";
+    /** "M3U" (link: lista, .m3u8 de um canal ou vídeo direto), "TEXT" (lista colada) ou "STALKER" (portal + MAC). */
+    private String kind = "M3U";
+    /** MAC do decodificador (só portais Stalker/MAG), ex.: 00:1A:79:XX:XX:XX. */
+    private String mac;
+    /** Conteúdo da lista colada (kind = TEXT). */
+    @Column(columnDefinition = "text")
+    private String content;
 }

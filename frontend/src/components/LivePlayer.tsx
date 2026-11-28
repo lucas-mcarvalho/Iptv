@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
-import { Heart, Loader2, RotateCcw, RotateCw, Maximize, Minimize, PictureInPicture2, Pause, Play, RefreshCw, Settings, SkipBack, SkipForward, Tv, Volume2, VolumeX } from 'lucide-react'
+import { Captions, Heart, Loader2, RotateCcw, RotateCw, Maximize, Minimize, PictureInPicture2, Pause, Play, RefreshCw, Settings, SkipBack, SkipForward, Tv, Volume2, VolumeX } from 'lucide-react'
 import type { Channel } from '../api'
 
 type Level = { index: number; label: string }
@@ -18,14 +18,33 @@ function parseTime(txt: string): number | undefined {
   return p.reduce((acc, n) => acc * 60 + n, 0)
 }
 
+/** SRT → WebVTT (vírgula dos milissegundos vira ponto; o resto é igual). */
+function toVtt(text: string) {
+  const t = text.replace(/^\uFEFF/, '').replace(/\r/g, '')
+  if (/^WEBVTT/.test(t.trimStart())) return t
+  return 'WEBVTT\n\n' + t.replace(/(\d\d:\d\d:\d\d),(\d{3})/g, '$1.$2')
+}
+
+/** Lê o arquivo como UTF-8; se não for, como Windows-1252 (comum em legendas .srt brasileiras). */
+async function readSubtitle(file: File) {
+  const buf = await file.arrayBuffer()
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf) } catch { return new TextDecoder('windows-1252').decode(buf) }
+}
+
+type Sub = { key: string; label: string }
+
 const coarse = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
 
-export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext }: {
+export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext, startAt, onProgress }: {
   channel: Channel
   favorite: boolean
   onFavorite: () => void
   onPrev?: () => void
   onNext?: () => void
+  /** Segundo em que filmes e episódios começam (continuar de onde parou). */
+  startAt?: number
+  /** Onde o vídeo parou: chamado a cada 15 s tocando, ao pausar, no fim e ao trocar/fechar. */
+  onProgress?: (channel: Channel, position: number, duration: number) => void
 }) {
   const box = useRef<HTMLDivElement>(null)
   const video = useRef<HTMLVideoElement>(null)
@@ -43,6 +62,12 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const [levels, setLevels] = useState<Level[]>([])
   const [level, setLevel] = useState(-1)
   const [menu, setMenu] = useState(false)
+  // legendas: faixas do HLS, faixas embutidas no vídeo e arquivos carregados pelo usuário
+  const [subs, setSubs] = useState<Sub[]>([])
+  const [sub, setSub] = useState('off')
+  const [ccMenu, setCcMenu] = useState(false)
+  const files = useRef<HTMLTrackElement[]>([])
+  const fileInput = useRef<HTMLInputElement>(null)
   const [tries, setTries] = useState(0)
   // filme/série (arquivo ou HLS com fim definido) tem duração e permite pular; canal ao vivo não
   const [vod, setVod] = useState(false)
@@ -52,7 +77,11 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const touch = coarse()
   const expanded = fs || fake
 
-  menuOpen.current = menu
+  menuOpen.current = menu || ccMenu
+  const startRef = useRef(startAt)
+  startRef.current = startAt
+  const progressRef = useRef(onProgress)
+  progressRef.current = onProgress
 
   const poke = useCallback(() => {
     setShowUi(true)
@@ -66,6 +95,9 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     if (!v) return
     setErr(undefined); setLoading(true); setLevels([]); setLevel(-1); setVod(channel.direct && !channel.hls); setCur(0); setDur(0); setGoto(null)
     let h: Hls | undefined
+    const at = startRef.current
+    const seekStart = () => { if (at && at > 0 && isFinite(v.duration)) v.currentTime = Math.max(0, Math.min(at, v.duration - 5)) }
+    v.addEventListener('loadedmetadata', seekStart, { once: true })
     // se nada tocar em 25 s, avisa em vez de ficar girando para sempre
     const watchdog = window.setTimeout(() => { if (v.readyState < 3) setErr('Este canal demorou demais para responder.') }, 25000)
     if (channel.direct && !channel.hls) {
@@ -105,14 +137,101 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     }
     return () => {
       window.clearTimeout(watchdog)
+      v.removeEventListener('loadedmetadata', seekStart)
       h?.destroy(); hls.current = undefined
       v.onerror = null; v.removeAttribute('src'); v.load()
     }
   }, [channel.playUrl, channel.direct, channel.hls, tries])
 
+  const refreshSubs = useCallback(() => {
+    const v = video.current
+    if (!v) return
+    const h = hls.current
+    const ours = new Set(files.current.map((t) => t.track))
+    const list: Sub[] = []
+    if (h) h.subtitleTracks.forEach((t, i) => list.push({ key: `hls:${i}`, label: t.name || t.lang || `Legenda ${i + 1}` }))
+    else Array.from(v.textTracks).forEach((t, i) => {
+      if (!ours.has(t) && (t.kind === 'subtitles' || t.kind === 'captions')) list.push({ key: `native:${i}`, label: t.label || t.language || `Legenda ${i + 1}` })
+    })
+    files.current.forEach((t, i) => list.push({ key: `file:${i}`, label: t.label }))
+    setSubs(list)
+  }, [])
+
+  const pickSub = useCallback((key: string) => {
+    const v = video.current
+    if (!v) return
+    const h = hls.current
+    Array.from(v.textTracks).forEach((t) => { t.mode = 'disabled' })
+    if (h) { h.subtitleTrack = -1; h.subtitleDisplay = false }
+    const [kind, n] = key.split(':')
+    const i = Number(n)
+    if (kind === 'hls' && h) { h.subtitleTrack = i; h.subtitleDisplay = true }
+    else if (kind === 'native' && v.textTracks[i]) v.textTracks[i].mode = 'showing'
+    else if (kind === 'file' && files.current[i]) files.current[i].track.mode = 'showing'
+    setSub(key)
+    setCcMenu(false)
+  }, [])
+
+  const loadSubFile = async (file: File) => {
+    const v = video.current
+    if (!v) return
+    const el = document.createElement('track')
+    el.kind = 'subtitles'
+    el.label = file.name.replace(/\.(srt|vtt)$/i, '')
+    el.srclang = 'pt'
+    el.src = URL.createObjectURL(new Blob([toVtt(await readSubtitle(file))], { type: 'text/vtt' }))
+    v.appendChild(el)
+    files.current.push(el)
+    refreshSubs()
+    pickSub(`file:${files.current.length - 1}`)
+  }
+
+  // ao trocar de vídeo, as legendas do anterior saem; as novas aparecem conforme o vídeo/HLS as anuncia
+  useEffect(() => {
+    const v = video.current
+    if (!v) return
+    setSub('off'); setCcMenu(false)
+    const tt = v.textTracks
+    tt.addEventListener('addtrack', refreshSubs)
+    tt.addEventListener('removetrack', refreshSubs)
+    const h = hls.current
+    h?.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, refreshSubs)
+    refreshSubs()
+    return () => {
+      tt.removeEventListener('addtrack', refreshSubs)
+      tt.removeEventListener('removetrack', refreshSubs)
+      h?.off(Hls.Events.SUBTITLE_TRACKS_UPDATED, refreshSubs)
+      files.current.forEach((t) => { URL.revokeObjectURL(t.src); t.remove() })
+      files.current = []
+    }
+  }, [channel.playUrl, tries, refreshSubs])
+
+  // posição de filmes e séries (vídeo com duração definida); o canal vai junto porque, ao trocar, o aviso é do anterior
+  useEffect(() => {
+    const v = video.current
+    if (!v) return
+    const ch = channel
+    let t = 0, d = 0
+    const track = () => { if (isFinite(v.duration) && v.duration > 0) { t = v.currentTime; d = v.duration } }
+    const report = () => { if (d > 0 && t > 0) progressRef.current?.(ch, t, d) }
+    const ended = () => { track(); t = d; report() }
+    const timer = window.setInterval(() => { if (!v.paused) report() }, 15000)
+    v.addEventListener('timeupdate', track)
+    v.addEventListener('pause', report)
+    v.addEventListener('ended', ended)
+    return () => {
+      window.clearInterval(timer)
+      v.removeEventListener('timeupdate', track)
+      v.removeEventListener('pause', report)
+      v.removeEventListener('ended', ended)
+      report()
+    }
+  }, [channel])
+
   useEffect(() => { if (video.current) { video.current.volume = volume; video.current.muted = muted } }, [volume, muted, channel.playUrl])
   useEffect(() => { poke(); return () => window.clearTimeout(hideTimer.current) }, [channel.playUrl, poke])
   useEffect(() => { setMenu(false) }, [channel.playUrl])
+  useEffect(() => { if (hls.current) hls.current.subtitleDisplay = false }, [channel.playUrl, tries]) // começa sem legenda
 
   // tela cheia real quando existe; senão (iPhone) o player ocupa a tela por CSS
   useEffect(() => {
@@ -194,7 +313,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   // toque: mostra/esconde os controles; mouse: clique pausa, duplo clique abre tela cheia
   const tapTimer = useRef<number>()
   const onTap = (e: React.MouseEvent<HTMLVideoElement>) => {
-    if (menu) { setMenu(false); return }
+    if (menu || ccMenu) { setMenu(false); setCcMenu(false); return }
     if (!touch) { toggle(); return }
     if (tapTimer.current) {
       window.clearTimeout(tapTimer.current); tapTimer.current = undefined
@@ -219,8 +338,8 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
 
   return (
     <div ref={box} onPointerMove={(e) => { if (e.pointerType === 'mouse') poke() }}
-      onMouseLeave={() => !touch && playing && !menu && setShowUi(false)}
-      className={`${size} overflow-hidden bg-black shadow-2xl ${uiVisible ? '' : 'cursor-none'}`}>
+      onMouseLeave={() => !touch && playing && !menu && !ccMenu && setShowUi(false)}
+      className={`${size} overflow-hidden bg-black shadow-2xl ${uiVisible ? 'cc-raise' : 'cursor-none'}`}>
       <video ref={video} autoPlay playsInline className="h-full w-full bg-black" onClick={onTap}
         onTimeUpdate={(e) => setCur(e.currentTarget.currentTime)}
         onDurationChange={(e) => {
@@ -259,7 +378,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
       <div className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-2 pt-10 transition-opacity sm:px-3 ${uiVisible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
         style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
         {menu && (
-          <div className="absolute bottom-full right-2 mb-1 max-h-[60%] min-w-40 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900/95 p-1.5 text-sm shadow-2xl backdrop-blur" onClick={(e) => e.stopPropagation()}>
+          <div className="absolute bottom-full right-2 mb-1 max-h-[min(18rem,55vh)] min-w-40 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900/95 p-1.5 text-sm shadow-2xl backdrop-blur" onClick={(e) => e.stopPropagation()}>
             <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Qualidade</div>
             {[{ index: -1, label: 'Automática' }, ...levels].map((l) => (
               <button key={l.index} onClick={() => pickLevel(l.index)}
@@ -267,6 +386,20 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
             ))}
           </div>
         )}
+        {ccMenu && (
+          <div className="absolute bottom-full right-2 mb-1 max-h-[min(18rem,55vh)] min-w-48 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900/95 p-1.5 text-sm shadow-2xl backdrop-blur" onClick={(e) => e.stopPropagation()}>
+            <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Legendas</div>
+            {[{ key: 'off', label: 'Desativadas' }, ...subs].map((t) => (
+              <button key={t.key} onClick={() => pickSub(t.key)}
+                className={`block w-full truncate rounded-lg px-3 py-2 text-left transition hover:bg-white/10 ${sub === t.key ? 'font-semibold text-accent-500' : 'text-zinc-200'}`}>{t.label}</button>
+            ))}
+            <button onClick={() => fileInput.current?.click()} className="mt-1 block w-full rounded-lg border-t border-white/10 px-3 py-2 text-left text-zinc-300 transition hover:bg-white/10">
+              Carregar arquivo (.srt / .vtt)…
+            </button>
+          </div>
+        )}
+        <input ref={fileInput} type="file" accept=".srt,.vtt,text/vtt" className="hidden"
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) loadSubFile(f); e.target.value = '' }} />
         {vod && dur > 0 && (
           <input type="range" min={0} max={Math.floor(dur)} value={Math.floor(cur)} onChange={(e) => seekTo(Number(e.target.value))}
             className="seek mb-1 h-5 w-full cursor-pointer accent-accent-500" aria-label="Posição" />
@@ -299,7 +432,12 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
           <span className="ml-auto flex items-center gap-0.5 sm:gap-1">
             {!vod && <button onClick={goLive} className="mr-1 rounded-full bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20" title="Voltar para o ao vivo">Ao vivo</button>}
             <button className={btn} onClick={onFavorite} title="Favorito" aria-label="Favorito"><Heart size={20} className={favorite ? 'fill-accent-500 text-accent-500' : ''} /></button>
-            {levels.length > 1 && <button className={btn} onClick={() => setMenu((m) => !m)} title="Qualidade" aria-label="Qualidade"><Settings size={20} /></button>}
+            {(vod || subs.length > 0) && (
+              <button className={btn} onClick={() => { setCcMenu((m) => !m); setMenu(false) }} title="Legendas" aria-label="Legendas">
+                <Captions size={20} className={sub !== 'off' ? 'text-accent-400' : ''} />
+              </button>
+            )}
+            {levels.length > 1 && <button className={btn} onClick={() => { setMenu((m) => !m); setCcMenu(false) }} title="Qualidade" aria-label="Qualidade"><Settings size={20} /></button>}
             {typeof document !== 'undefined' && document.pictureInPictureEnabled && !touch && <button className={btn} onClick={pip} title="Picture-in-Picture" aria-label="Picture-in-Picture"><PictureInPicture2 size={20} /></button>}
             <button className={btn} onClick={toggleFs} title="Tela cheia (f)" aria-label="Tela cheia">{expanded ? <Minimize size={20} /> : <Maximize size={20} />}</button>
           </span>

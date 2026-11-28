@@ -1,7 +1,12 @@
 package com.streamhub.channels;
 
+import java.util.List;
+
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -11,8 +16,12 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/iptv")
 public class IptvController {
     private final IptvService service;
+    private final IptvLibraryService library;
 
-    public IptvController(IptvService service) { this.service = service; }
+    public IptvController(IptvService service, IptvLibraryService library) {
+        this.service = service;
+        this.library = library;
+    }
 
     @GetMapping("/{source}/home")
     public IptvService.Home home(@PathVariable long source) { return service.home(source); }
@@ -24,6 +33,33 @@ public class IptvController {
         return service.items(source, type, group, q, offset, limit);
     }
 
+    @GetMapping("/{source}/details")
+    public IptvService.Details details(@PathVariable long source, @RequestParam String type, @RequestParam String id) {
+        return service.details(source, type, id);
+    }
+
     @GetMapping("/{source}/series")
     public IptvService.ShowView series(@PathVariable long source, @RequestParam String key) { return service.show(source, key); }
+
+    // ---------- salvos ----------
+
+    @GetMapping("/{source}/saved")
+    public List<IptvService.Item> saved(@PathVariable long source) { return library.saved(source); }
+
+    @PutMapping("/{source}/saved")
+    public void save(@PathVariable long source, @RequestBody IptvLibraryService.SaveRequest req) { library.save(source, req); }
+
+    @DeleteMapping("/{source}/saved")
+    public void unsave(@PathVariable long source, @RequestParam String type, @RequestParam String id) { library.unsave(source, type, id); }
+
+    // ---------- continuar assistindo ----------
+
+    @GetMapping("/{source}/resume")
+    public List<IptvLibraryService.Resume> resume(@PathVariable long source) { return library.resume(source); }
+
+    @PutMapping("/{source}/resume")
+    public void progress(@PathVariable long source, @RequestBody IptvLibraryService.ProgressRequest req) { library.progress(source, req); }
+
+    @DeleteMapping("/{source}/resume")
+    public void forget(@PathVariable long source, @RequestParam String type, @RequestParam String id) { library.forget(source, type, id); }
 }

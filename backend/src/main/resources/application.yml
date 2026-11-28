@@ -31,3 +31,6 @@ streamhub:
   cors:
     allowed-origins: ${APP_CORS_ORIGINS:http://localhost:5174}
   secret: ${APP_SECRET:change-me-in-production}
+  # Sinopse, direção e elenco; também pode ser configurada pela interface.
+  tmdb:
+    key: ${TMDB_API_KEY:}

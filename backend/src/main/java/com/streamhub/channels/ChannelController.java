@@ -19,38 +19,43 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 @RestController
 @RequestMapping("/api/channels")
 public class ChannelController {
-    public record SourceView(Long id, String name, String origin, String url, boolean builtin, int position) {}
+    public record SourceView(Long id, String name, String origin, String url, boolean builtin, int position, String kind) {
+        static SourceView of(ChannelSource s) {
+            return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition(), s.getKind() == null ? "M3U" : s.getKind());
+        }
+    }
 
-    public record AddSource(String name, String url, String origin, String section) {}
+    /** `kind`: M3U (link), TEXT (`content` colado) ou STALKER (`url` do portal + `mac`). */
+    public record AddSource(String name, String url, String origin, String section, String kind, String mac, String content) {}
 
     private final ChannelService service;
 
     public ChannelController(ChannelService service) { this.service = service; }
 
-    public record Limits(int maxListMb, int minMb, int maxMb, int defaultMb) {}
+    /** `minListKb`: tamanho mínimo da lista (0 = sem mínimo); `maxListMb`: tamanho máximo; os demais são a faixa permitida para o máximo. */
+    public record Limits(int minListKb, int maxListMb, int minMb, int maxMb, int defaultMb) {}
 
-    public record SetLimit(int maxListMb) {}
+    public record SetLimit(Integer minListKb, Integer maxListMb) {}
 
     @GetMapping("/settings")
     public Limits limits() {
-        return new Limits(service.maxListMb(), ChannelService.MIN_MAX_LIST_MB, ChannelService.MAX_MAX_LIST_MB, ChannelService.DEFAULT_MAX_LIST_MB);
+        return new Limits(service.minListKb(), service.maxListMb(), ChannelService.MIN_MAX_LIST_MB, ChannelService.MAX_MAX_LIST_MB, ChannelService.DEFAULT_MAX_LIST_MB);
     }
 
     @PutMapping("/settings")
     public Limits setLimits(@RequestBody SetLimit req) {
-        service.setMaxListMb(req.maxListMb());
+        service.setListLimits(req.minListKb(), req.maxListMb());
         return limits();
     }
 
     @GetMapping("/sources")
     public List<SourceView> sources(@RequestParam(defaultValue = "TV") String section) {
-        return service.sources(section).stream().map(s -> new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition())).toList();
+        return service.sources(section).stream().map(SourceView::of).toList();
     }
 
     @PostMapping("/sources")
     public SourceView add(@RequestBody AddSource req) {
-        ChannelSource s = service.addSource(req.name(), req.url(), req.origin(), req.section());
-        return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition());
+        return SourceView.of(service.addSource(req.name(), req.url(), req.origin(), req.section(), req.kind(), req.mac(), req.content()));
     }
 
     @DeleteMapping("/sources/{id}")

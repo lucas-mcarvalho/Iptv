@@ -52,4 +52,29 @@ class IptvCatalogTest {
         assertEquals(2020, IptvCatalog.year("Filme (2020)"));
         assertEquals("Filme", IptvService.cleanTitle("Filme (2020)"));
     }
+
+    @Test
+    void readsVersionMarks() {
+        assertEquals(new IptvCatalog.Tags("Busca no Deserto", "Legendado", List.of()), IptvCatalog.tags("Busca no Deserto [L]"));
+        assertEquals(new IptvCatalog.Tags("Davi Nasce Um Rei", null, List.of("4K", "Dolby Vision", "HDR")), IptvCatalog.tags("Davi Nasce Um Rei 4K [DV][HDR]"));
+        assertEquals(new IptvCatalog.Tags("Renfield", null, List.of("4K")), IptvCatalog.tags("Renfield 4K [Hybrid]"));
+        assertEquals(new IptvCatalog.Tags("Captain Marvel", "Legendado", List.of()), IptvCatalog.tags("Captain Marvel Legendado"));
+        assertEquals(new IptvCatalog.Tags("Kara Para Ask", "Dublado · Espanhol", List.of()), IptvCatalog.tags("Kara Para Ask [DUB] [ESPANHOL]"));
+        assertEquals(new IptvCatalog.Tags("Duna", null, List.of()), IptvCatalog.tags("Duna (2021)"));
+        assertEquals(new IptvCatalog.Tags("Cam Girls - Garotas da Web", null, List.of()), IptvCatalog.tags("Cam Girls - Garotas da Web"));
+        assertEquals(new IptvCatalog.Tags("Filme (Versão Estendida)", null, List.of()), IptvCatalog.tags("Filme (Versão Estendida)"));
+    }
+
+    @Test
+    void groupsVersionsOfTheSameTitle() {
+        IptvCatalog.Index idx = IptvCatalog.build(List.of(
+            e("O Tesouro de Sarah", "Filmes", "http://p.tv/movie/u/p/1.mp4"),
+            e("O Tesouro de Sarah 4K", "4K", "http://p.tv/movie/u/p/2.mp4"),
+            e("O Tesouro de Sarah [L]", "Legendados", "http://p.tv/movie/u/p/3.mp4"),
+            e("Outro Filme", "Filmes", "http://p.tv/movie/u/p/4.mp4"),
+            e("Yemin S01E01", "Séries", "http://p.tv/series/u/p/5.mp4"),
+            e("Yemin [L] S01E01", "Séries", "http://p.tv/series/u/p/6.mp4")));
+        assertEquals(List.of(0, 1, 2), idx.movieVersions().get("o-tesouro-de-sarah"));
+        assertEquals(List.of("yemin", "yemin-l"), idx.showVersions().get("yemin").stream().map(IptvCatalog.Show::key).toList());
+    }
 }

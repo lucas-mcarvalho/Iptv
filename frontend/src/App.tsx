@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { Film, Home, ListVideo, LogOut, type LucideIcon, MonitorPlay, Radio } from 'lucide-react'
+import { Film, Heart, Home, ListVideo, LogOut, type LucideIcon, MonitorPlay, Radio, Settings as SettingsIcon } from 'lucide-react'
 import { api, ApiError, auth } from './api'
+import Settings from './components/Settings'
 import { ToastProvider } from './components/Toast'
 import { btn, input } from './components/ui'
 import Iptv from './pages/Iptv'
@@ -42,12 +43,14 @@ const NAV: { to: string; label: string; icon: LucideIcon }[] = [
   { to: '/movies', label: 'Filmes', icon: Film },
   { to: '/series', label: 'Séries', icon: ListVideo },
   { to: '/live', label: 'Ao vivo', icon: Radio },
+  { to: '/saved', label: 'Salvos', icon: Heart },
 ]
 
 function Layout({ onLogout }: { onLogout: () => void }) {
   const loc = useLocation()
   const go = useNavigate()
   const [scrolled, setScrolled] = useState(false)
+  const [settings, setSettings] = useState(false)
   useEffect(() => {
     const f = () => setScrolled(window.scrollY > 60)
     f()
@@ -75,7 +78,8 @@ function Layout({ onLogout }: { onLogout: () => void }) {
             )
           })}
         </nav>
-        <div className="flex items-center justify-end">
+        <div className="flex items-center justify-end gap-2">
+          <button onClick={() => setSettings(true)} title="Configurações" className="grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-black/40 text-zinc-300 backdrop-blur transition hover:border-accent-500 hover:text-accent-400"><SettingsIcon size={16} /></button>
           <button onClick={() => { auth.clear(); onLogout() }} title="Sair" className="grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-black/40 text-zinc-300 backdrop-blur transition hover:border-accent-500 hover:text-accent-400"><LogOut size={16} /></button>
         </div>
         <div className={`pointer-events-none absolute inset-x-0 top-0 -z-10 h-24 bg-gradient-to-b from-canvas via-canvas/80 to-transparent transition-opacity duration-300 ${!home || scrolled ? 'opacity-100' : 'opacity-0'}`} />
@@ -85,6 +89,7 @@ function Layout({ onLogout }: { onLogout: () => void }) {
           <Outlet />
         </motion.div>
       </main>
+      {settings && <Settings onClose={() => setSettings(false)} />}
       <footer className="border-t border-line/70 px-5 py-4 text-xs text-zinc-500 md:px-10">Use apenas listas IPTV que você tem direito de assistir.</footer>
     </div>
   )
@@ -107,6 +112,7 @@ export default function App() {
             <Route path="movies" element={<Iptv view="MOVIE" />} />
             <Route path="series" element={<Iptv view="SERIES" />} />
             <Route path="live" element={<Iptv view="LIVE" />} />
+            <Route path="saved" element={<Iptv view="saved" />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>
