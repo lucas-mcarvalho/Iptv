@@ -27,14 +27,14 @@ final class GenreClassifier {
     private static final Map<String, Pattern> KEYWORDS = new LinkedHashMap<>();
 
     static {
-        KEYWORDS.put("Desenho", p("kids|cartoon|anime|disney|nick|nickelodeon|boomerang|cartoonito|gloob|gloobinho|baby|junior|toon|pocoyo|peppa|infantil|mickey|turma|patrulha|discovery kids|pequenos"));
+        KEYWORDS.put("Desenho", p("kids|cartoon|anime|disney|nick|nickelodeon|boomerang|cartoonito|gloob|gloobinho|baby|junior|toon|pocoyo|peppa|infantil|infantis|desenho|desenhos|mickey|turma|patrulha|discovery kids|pequenos"));
         KEYWORDS.put("Esportes", p("sport|sports|esporte|esportes|futebol|football|soccer|espn|premiere|combate|nba|nfl|ufc|tennis|golf|racing|f1|sportv|dazn|eurosport|wrestling|motor|fight|bein"));
         KEYWORDS.put("Filmes", p("movie|movies|film|filmes|cine|cinema|telecine|hbo|cinemax|megapix|tcm|studio universal|filmex|kino"));
-        KEYWORDS.put("Séries", p("series|serie|sitcom|novela|telenovela"));
+        KEYWORDS.put("Séries", p("series|serie|novelas|sitcom|novela|telenovela"));
         KEYWORDS.put("Notícias", p("news|noticia|noticias|jornal|cnn|globonews|record news|bbc|al jazeera|euronews|sky news|reuters|tv senado|tv camara"));
-        KEYWORDS.put("Música", p("music|musica|mtv|vevo|radio|hits|fm|rock|sertanejo|kiss|rap|jazz|clips"));
-        KEYWORDS.put("Documentários", p("doc|docs|documentary|documentario|discovery|history|nat geo|national geographic|animal planet|science|curiosity|travel|viagem"));
-        KEYWORDS.put("Religioso", p("relig|gospel|igreja|cancao nova|aparecida|rede vida|church|catolic|cristo|biblia|god"));
+        KEYWORDS.put("Música", p("music|musica|musicais|radios|mtv|vevo|radio|hits|fm|rock|sertanejo|kiss|rap|jazz|clips"));
+        KEYWORDS.put("Documentários", p("doc|docs|documentary|documentario|documentarios|discovery|history|nat geo|national geographic|animal planet|science|curiosity|travel|viagem"));
+        KEYWORDS.put("Religioso", p("relig|religiosos|religioso|gospel|igreja|cancao nova|aparecida|rede vida|church|catolic|cristo|biblia|god"));
         KEYWORDS.put("Culinária", p("cook|food|culin|gourmet|receita|chef"));
         KEYWORDS.put("Educação", p("educa|escola|univesp|aula|curso|cultura"));
     }

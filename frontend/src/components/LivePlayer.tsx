@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
-import { Captions, Heart, Loader2, RotateCcw, RotateCw, Maximize, Minimize, PictureInPicture2, Pause, Play, RefreshCw, Settings, SkipBack, SkipForward, Tv, Volume2, VolumeX } from 'lucide-react'
-import type { Channel } from '../api'
+import { Captions, Heart, List, Loader2, RotateCcw, RotateCw, Maximize, Minimize, PictureInPicture2, Pause, Play, RefreshCw, Settings, SkipBack, SkipForward, Tv, Volume2, VolumeX } from 'lucide-react'
+import type { Channel, LiveChannel } from '../api'
+import { hm, look, nowOf, pct } from '../lib'
+import { LiveBadge, NumberTile, Progress } from './Cards'
+import { audioLabel, canPlayAudio, channelsLabel, langLabel, readAudioTracks, shortResolution, type AudioInfo } from '../mediaInfo'
 
 type Level = { index: number; label: string }
 
@@ -33,9 +36,27 @@ async function readSubtitle(file: File) {
 
 type Sub = { key: string; label: string }
 
+/** Faixas de áudio do próprio navegador: só o Safari as oferece; nos outros, o arquivo toca sempre a mesma faixa. */
+type NativeAudio = { length: number; [i: number]: { enabled: boolean; language: string; label: string } }
+const nativeAudio = (v: HTMLVideoElement | null) => (v as unknown as { audioTracks?: NativeAudio } | null)?.audioTracks
+
+/** Motivo da falha ao abrir a playlist do canal; o proxy repassa o status do servidor de origem. */
+function manifestError(details: string, status?: number) {
+  if (details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) return 'O servidor respondeu, mas não em um formato que o navegador toca.'
+  if (status === 401 || status === 403) return `O servidor deste canal recusou o acesso (erro ${status}).`
+  if (status === 404 || status === 410) return `Este canal saiu do ar ou mudou de endereço (erro ${status}).`
+  return 'O servidor deste canal não respondeu. Listas públicas mudam e falham com frequência.'
+}
+
+/** Quando o último vídeo começou a abrir: trocas seguidas de canal esperam um pouco, para não abrir os que só passaram. */
+let lastOpen = 0
+
 const coarse = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
 
-export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext, startAt, onProgress }: {
+/** Canal ao vivo: número e programa sobre o vídeo e, em tela cheia, a lista de canais que abre à esquerda. */
+export type LiveInfo = { current: LiveChannel; list: LiveChannel[]; now: number; onPick: (c: LiveChannel) => void }
+
+export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext, startAt, onProgress, live }: {
   channel: Channel
   favorite: boolean
   onFavorite: () => void
@@ -45,6 +66,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   startAt?: number
   /** Onde o vídeo parou: chamado a cada 15 s tocando, ao pausar, no fim e ao trocar/fechar. */
   onProgress?: (channel: Channel, position: number, duration: number) => void
+  live?: LiveInfo
 }) {
   const box = useRef<HTMLDivElement>(null)
   const video = useRef<HTMLVideoElement>(null)
@@ -62,6 +84,11 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const [levels, setLevels] = useState<Level[]>([])
   const [level, setLevel] = useState(-1)
   const [menu, setMenu] = useState(false)
+  // o que está tocando agora: tamanho do vídeo e faixas de áudio (do HLS, ou lidas do arquivo)
+  const [res, setRes] = useState('')
+  const [audios, setAudios] = useState<AudioInfo[]>([])
+  const [audio, setAudio] = useState(0)
+  const [canPickAudio, setCanPickAudio] = useState(false)
   // legendas: faixas do HLS, faixas embutidas no vídeo e arquivos carregados pelo usuário
   const [subs, setSubs] = useState<Sub[]>([])
   const [sub, setSub] = useState('off')
@@ -74,10 +101,11 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const [cur, setCur] = useState(0)
   const [dur, setDur] = useState(0)
   const [goto, setGoto] = useState<string | null>(null)
+  const [drawer, setDrawer] = useState(false)
   const touch = coarse()
   const expanded = fs || fake
 
-  menuOpen.current = menu || ccMenu
+  menuOpen.current = menu || ccMenu || drawer
   const startRef = useRef(startAt)
   startRef.current = startAt
   const progressRef = useRef(onProgress)
@@ -100,28 +128,37 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     v.addEventListener('loadedmetadata', seekStart, { once: true })
     // se nada tocar em 25 s, avisa em vez de ficar girando para sempre
     const watchdog = window.setTimeout(() => { if (v.readyState < 3) setErr('Este canal demorou demais para responder.') }, 25000)
+    // o pedido sai um instante depois: se o canal for trocado (ou o React remontar o player) antes disso, nada é aberto.
+    // Muitas contas IPTV aceitam uma conexão só, e um pedido abandonado atrasa ou derruba o seguinte.
+    let load = () => {}
     if (channel.direct && !channel.hls) {
-      v.src = channel.playUrl
       v.onerror = () => setErr('Não foi possível abrir este vídeo. O arquivo pode ter saído do ar ou usar um formato que o navegador não toca.')
-      v.play().catch(() => {})
+      load = () => { v.src = channel.playUrl; v.play().catch(() => {}) }
     } else if (Hls.isSupported()) {
       h = new Hls({ maxBufferLength: 20, enableWorker: true, lowLatencyMode: false })
       hls.current = h
-      h.loadSource(channel.playUrl)
       h.attachMedia(v)
+      load = () => h?.loadSource(channel.playUrl)
       h.on(Hls.Events.LEVEL_LOADED, (_e, data) => setVod(!data.details.live))
       h.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
         const seen = new Set<number>()
         const ls: Level[] = []
         data.levels.forEach((l, index) => {
-          if (l.height && !seen.has(l.height)) { seen.add(l.height); ls.push({ index, label: l.height + 'p' }) }
+          if (l.height && !seen.has(l.height)) { seen.add(l.height); ls.push({ index, label: shortResolution(l.width, l.height) }) }
         })
-        setLevels(ls.sort((a, b) => parseInt(b.label) - parseInt(a.label)))
+        setLevels(ls.sort((a, b) => data.levels[b.index].height - data.levels[a.index].height))
         v.play().catch(() => setLoading(false))
       })
       let netRetries = 0, mediaRetries = 0
       h.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return
+        // sem a playlist principal não há o que retomar (startLoad não a baixa de novo): avisa já, com o motivo
+        if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT
+          || data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) {
+          window.clearTimeout(watchdog)
+          setErr(manifestError(data.details, data.response?.code))
+          return
+        }
         // tenta se recuperar antes de avisar (trocas de anúncio e quedas de rede são comuns em TV ao vivo)
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) { netRetries++; h?.startLoad(); return }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) { mediaRetries++; h?.recoverMediaError(); return }
@@ -129,17 +166,71 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
         setErr('Este canal está indisponível no momento. Listas públicas mudam e falham com frequência.')
       })
     } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
-      v.src = channel.playUrl
       v.onerror = () => setErr('Este canal está indisponível no momento.')
-      v.play().catch(() => {})
+      load = () => { v.src = channel.playUrl; v.play().catch(() => {}) }
     } else {
       setErr('Este navegador não suporta reprodução de TV ao vivo (HLS).')
     }
+    const opening = window.setTimeout(() => { lastOpen = Date.now(); load() }, Date.now() - lastOpen < 600 ? 250 : 0)
     return () => {
+      window.clearTimeout(opening)
       window.clearTimeout(watchdog)
       v.removeEventListener('loadedmetadata', seekStart)
       h?.destroy(); hls.current = undefined
       v.onerror = null; v.removeAttribute('src'); v.load()
+    }
+  }, [channel.playUrl, channel.direct, channel.hls, tries])
+
+  // qualidade e áudio do que está tocando
+  useEffect(() => {
+    const v = video.current
+    if (!v) return
+    setRes(''); setAudios([]); setAudio(0); setCanPickAudio(false)
+    const size = () => setRes(v.videoWidth > 0 ? shortResolution(v.videoWidth, v.videoHeight) : '')
+    v.addEventListener('loadedmetadata', size)
+    v.addEventListener('resize', size) // o HLS troca de qualidade no meio do vídeo
+    const ctl = new AbortController()
+    const h = hls.current
+    let playing: AudioInfo = {} // formato do áudio que chegou; as playlists quase nunca informam
+    const fromHls = () => {
+      if (!h) return
+      const tracks = h.audioTracks
+      const now = Math.max(0, h.audioTrack)
+      setAudio(now)
+      setCanPickAudio(tracks.length > 1)
+      setAudios(tracks.length
+        ? tracks.map((t, i) => ({ lang: t.lang, name: t.name, channels: parseInt(t.channels ?? '') || (i === now ? playing.channels : undefined), codec: t.audioCodec ?? (i === now ? playing.codec : undefined) }))
+        : playing.codec ? [playing] : [])
+    }
+    const fromFile = async () => {
+      const list = await readAudioTracks(channel.playUrl, ctl.signal)
+      if (ctl.signal.aborted) return
+      const native = nativeAudio(v)
+      if (native && native.length > 1) {
+        const all = Array.from({ length: native.length }, (_, i) => native[i])
+        setAudios(all.map((t, i) => (list.length === all.length ? list[i] : { lang: t.language, name: t.label })))
+        setAudio(Math.max(0, all.findIndex((t) => t.enabled)))
+        setCanPickAudio(true)
+      } else setAudios(list)
+    }
+    if (h) {
+      h.on(Hls.Events.AUDIO_TRACKS_UPDATED, fromHls)
+      h.on(Hls.Events.AUDIO_TRACK_SWITCHED, fromHls)
+      h.on(Hls.Events.BUFFER_CODECS, (_e, data) => {
+        const a = data.audio ?? data.audiovideo
+        if (!a) return
+        playing = { codec: a.levelCodec || a.codec, channels: data.audio?.metadata?.channelCount }
+        fromHls()
+      })
+    } else if (channel.direct && !channel.hls) {
+      // só depois que o vídeo abriu: alguns servidores limitam as conexões por lista
+      v.addEventListener('loadeddata', fromFile, { once: true })
+    }
+    return () => {
+      ctl.abort()
+      v.removeEventListener('loadedmetadata', size)
+      v.removeEventListener('resize', size)
+      v.removeEventListener('loadeddata', fromFile)
     }
   }, [channel.playUrl, channel.direct, channel.hls, tries])
 
@@ -231,6 +322,12 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   useEffect(() => { if (video.current) { video.current.volume = volume; video.current.muted = muted } }, [volume, muted, channel.playUrl])
   useEffect(() => { poke(); return () => window.clearTimeout(hideTimer.current) }, [channel.playUrl, poke])
   useEffect(() => { setMenu(false) }, [channel.playUrl])
+  useEffect(() => { if (!expanded) setDrawer(false) }, [expanded])
+  useEffect(() => {
+    if (!drawer) return
+    const el = box.current?.querySelector<HTMLElement>('[data-drawer] [aria-current=true]')
+    el?.focus(); el?.scrollIntoView({ block: 'center' })
+  }, [drawer])
   useEffect(() => { if (hls.current) hls.current.subtitleDisplay = false }, [channel.playUrl, tries]) // começa sem legenda
 
   // tela cheia real quando existe; senão (iPhone) o player ocupa a tela por CSS
@@ -294,10 +391,33 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     setMenu(false)
   }
 
-  // atalhos: espaço = pausar · f = tela cheia · m = mudo · ←/→ = canal anterior/próximo
+  const pickAudio = (i: number) => {
+    const native = nativeAudio(video.current)
+    if (hls.current) hls.current.audioTrack = i
+    else if (native) for (let n = 0; n < native.length; n++) native[n].enabled = n === i
+    setAudio(i)
+    setMenu(false)
+  }
+
+  // atalhos: espaço = pausar, f = tela cheia, m = mudo, ←/→ = canal anterior/próximo (ou 10 s em filmes e séries)
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const t = (e.target as HTMLElement)?.tagName
+      // tela cheia ao vivo: cima/baixo trocam de canal e a esquerda abre a lista (com ela aberta, as setas andam nela)
+      if (live && expanded && e.key.startsWith('Arrow')) {
+        e.preventDefault()
+        poke()
+        if (drawer) {
+          const items = Array.from(box.current?.querySelectorAll<HTMLElement>('[data-drawer] button') ?? [])
+          const at = items.indexOf(document.activeElement as HTMLElement)
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { const n = items[Math.max(0, Math.min(items.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))]; n?.focus(); n?.scrollIntoView({ block: 'nearest' }) }
+          else if (e.key === 'ArrowRight') setDrawer(false)
+        } else if (e.key === 'ArrowUp') onNext?.()
+        else if (e.key === 'ArrowDown') onPrev?.()
+        else if (e.key === 'ArrowLeft') setDrawer(true)
+        return
+      }
+      if (t === 'BUTTON' && (e.key === ' ' || !box.current?.contains(e.target as Node))) return // o botão em foco responde
       if (t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return
       if (e.key === ' ' || e.key === 'k') { e.preventDefault(); toggle() }
       else if (e.key === 'f') toggleFs()
@@ -308,12 +428,12 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
-  }, [toggle, toggleFs, onNext, onPrev, fake, vod, seekTo])
+  }, [toggle, toggleFs, onNext, onPrev, fake, vod, seekTo, live, expanded, drawer, poke])
 
   // toque: mostra/esconde os controles; mouse: clique pausa, duplo clique abre tela cheia
   const tapTimer = useRef<number>()
   const onTap = (e: React.MouseEvent<HTMLVideoElement>) => {
-    if (menu || ccMenu) { setMenu(false); setCcMenu(false); return }
+    if (menu || ccMenu || drawer) { setMenu(false); setCcMenu(false); setDrawer(false); return }
     if (!touch) { toggle(); return }
     if (tapTimer.current) {
       window.clearTimeout(tapTimer.current); tapTimer.current = undefined
@@ -330,17 +450,26 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     }, 260)
   }
 
+  const nowAudio: AudioInfo | undefined = canPickAudio || audios.length === 1 ? audios[audio] : undefined
+  const audioShort = nowAudio ? [langLabel(nowAudio.lang), channelsLabel(nowAudio.channels)].filter(Boolean).join(' · ') || audioLabel(nowAudio)
+    : audios.length > 1 ? `${audios.length} áudios` : ''
+  const audioText = (a: AudioInfo, i: number) => (audioLabel(a) || `Áudio ${i + 1}`) + (canPlayAudio(a.codec) ? '' : ' (sem som neste navegador)')
+  const chip = 'shrink-0 rounded-md bg-nav/75 px-2 py-1 text-xs font-semibold leading-none'
+  const menuTitle = 'px-3 py-1.5 font-display text-base font-bold'
+
   const uiVisible = showUi || !playing || !!err
-  const btn = 'grid h-10 w-10 shrink-0 place-items-center rounded-full text-white transition hover:bg-white/15 active:bg-white/25'
+  const btn = 'grid h-10 w-10 shrink-0 place-items-center rounded-full transition hover:bg-surface2'
   const size = fake ? 'fixed inset-0 z-[100] h-[100dvh] w-screen'
     : fs ? 'h-full w-full'
-    : 'relative mx-auto aspect-video w-full max-w-5xl rounded-none sm:rounded-2xl'
+    : 'relative mx-auto aspect-video w-full rounded-none sm:rounded-3xl'
+
+  const nowP = live && nowOf(live.current, live.now)
 
   return (
-    <div ref={box} onPointerMove={(e) => { if (e.pointerType === 'mouse') poke() }}
+    <div ref={box} data-own-keys onPointerMove={(e) => { if (e.pointerType === 'mouse') poke() }}
       onMouseLeave={() => !touch && playing && !menu && !ccMenu && setShowUi(false)}
-      className={`${size} overflow-hidden bg-black shadow-2xl ${uiVisible ? 'cc-raise' : 'cursor-none'}`}>
-      <video ref={video} autoPlay playsInline className="h-full w-full bg-black" onClick={onTap}
+      className={`on-video ${size} overflow-hidden bg-nav ${uiVisible ? 'cc-raise' : 'cursor-none'}`}>
+      <video ref={video} autoPlay playsInline className="h-full w-full bg-nav" onClick={onTap}
         onTimeUpdate={(e) => setCur(e.currentTarget.currentTime)}
         onDurationChange={(e) => {
           const d = e.currentTarget.duration
@@ -350,50 +479,64 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
         onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
         onWaiting={() => setLoading(true)} onPlaying={() => { setLoading(false); setErr(undefined); setPlaying(true) }} onCanPlay={() => setLoading(false)} />
 
-      {loading && !err && <div className="pointer-events-none absolute inset-0 grid place-items-center"><Loader2 size={44} className="animate-spin text-white/80" /></div>}
+      {loading && !err && <div className="pointer-events-none absolute inset-0 grid place-items-center"><Loader2 size={44} className="animate-spin text-accent-text" /></div>}
 
       {!playing && !loading && !err && (
-        <button onClick={toggle} aria-label="Reproduzir" className="absolute left-1/2 top-1/2 grid h-16 w-16 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-accent-600/90 shadow-xl backdrop-blur transition active:scale-95">
-          <Play size={30} fill="white" className="ml-1" />
+        <button onClick={toggle} aria-label="Reproduzir" className="absolute left-1/2 top-1/2 grid h-16 w-16 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-accent text-onaccent transition active:scale-95">
+          <Play size={30} fill="currentColor" className="ml-1" />
         </button>
       )}
 
       {err && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/80 p-6 text-center">
-          <Tv size={34} className="text-zinc-500" />
-          <p className="max-w-sm text-sm text-zinc-200">{err}</p>
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-nav/90 p-6 text-center">
+          <Tv size={34} className="text-muted" />
+          <p className="max-w-sm text-sm">{err}</p>
           <div className="flex flex-wrap justify-center gap-2">
-            <button onClick={() => setTries((n) => n + 1)} className="flex items-center gap-1.5 rounded-full bg-accent-600 px-4 py-2 text-sm font-semibold"><RefreshCw size={15} />Tentar de novo</button>
-            {onNext && <button onClick={onNext} className="flex items-center gap-1.5 rounded-full bg-white/10 px-4 py-2 text-sm font-semibold hover:bg-white/20"><SkipForward size={15} />Próximo canal</button>}
+            <button onClick={() => setTries((n) => n + 1)} className="flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-onaccent"><RefreshCw size={15} />Tentar de novo</button>
+            {onNext && <button onClick={onNext} className="flex items-center gap-1.5 rounded-xl bg-surface2 px-4 py-2.5 text-sm font-semibold"><SkipForward size={15} />Próximo canal</button>}
           </div>
         </div>
       )}
 
-      <div className={`pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3 pb-8 pt-3 transition-opacity sm:px-4 ${uiVisible ? 'opacity-100' : 'opacity-0'}`}
+      <div className={`pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 bg-gradient-to-b from-nav/90 to-transparent px-3 pb-8 pt-3 transition-opacity sm:px-4 ${uiVisible ? 'opacity-100' : 'opacity-0'}`}
         style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top))' }}>
-        {!vod && <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-red-600 px-2.5 py-0.5 text-[11px] font-bold"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />AO VIVO</span>}
-        <span className="truncate text-sm font-semibold text-white [text-shadow:0_1px_3px_#000] sm:text-base">{channel.name}</span>
+        {!vod && <LiveBadge className="shrink-0" />}
+        <span className="truncate text-sm font-semibold sm:text-base">{live && !expanded ? '' : channel.name}</span>
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {res && <span className={chip} title="Qualidade do vídeo">{res}</span>}
+          {audioShort && <span className={`${chip} hidden sm:inline`} title="Áudio">{audioShort}</span>}
+          {live && expanded && <NumberTile c={live.current} on className="h-14 w-14 text-lg" />}
+        </span>
       </div>
 
-      <div className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-2 pt-10 transition-opacity sm:px-3 ${uiVisible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
+      <div className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-nav via-nav/70 to-transparent px-3 pt-16 transition-opacity sm:px-5 ${uiVisible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
         style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
         {menu && (
-          <div className="absolute bottom-full right-2 mb-1 max-h-[min(18rem,55vh)] min-w-40 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900/95 p-1.5 text-sm shadow-2xl backdrop-blur" onClick={(e) => e.stopPropagation()}>
-            <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Qualidade</div>
-            {[{ index: -1, label: 'Automática' }, ...levels].map((l) => (
+          <div className="absolute bottom-full right-2 mb-1 max-h-[min(22rem,55vh)] min-w-48 max-w-72 overflow-y-auto rounded-2xl bg-surface p-2 text-sm" onClick={(e) => e.stopPropagation()}>
+            <div className={menuTitle}>Qualidade</div>
+            {levels.length > 1 ? [{ index: -1, label: 'Automática' }, ...levels].map((l) => (
               <button key={l.index} onClick={() => pickLevel(l.index)}
-                className={`block w-full rounded-lg px-3 py-2 text-left transition hover:bg-white/10 ${level === l.index ? 'font-semibold text-accent-500' : 'text-zinc-200'}`}>{l.label}</button>
-            ))}
+                className={`block w-full rounded-lg px-3 py-2 text-left transition hover:bg-surface2 ${level === l.index ? 'font-semibold text-accent-text' : ''}`}>
+                {l.label}{l.index === -1 && level === -1 && res ? ` (${res})` : ''}
+              </button>
+            )) : <div className="px-3 py-2">{res || 'Lendo…'}</div>}
+            <div className={`${menuTitle} mt-1 pt-2`}>Áudio</div>
+            {!audios.length && <div className="px-3 py-2 text-muted">Não informado</div>}
+            {audios.map((a, i) => (canPickAudio ? (
+              <button key={i} onClick={() => pickAudio(i)}
+                className={`block w-full rounded-lg px-3 py-2 text-left transition hover:bg-surface2 ${audio === i ? 'font-semibold text-accent-text' : ''}`}>{audioText(a, i)}</button>
+            ) : <div key={i} className="px-3 py-2">{audioText(a, i)}</div>))}
+            {!canPickAudio && audios.length > 1 && <p className="px-3 pb-2 pt-1 text-xs text-muted">Este navegador não deixa trocar o áudio deste arquivo.</p>}
           </div>
         )}
         {ccMenu && (
-          <div className="absolute bottom-full right-2 mb-1 max-h-[min(18rem,55vh)] min-w-48 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900/95 p-1.5 text-sm shadow-2xl backdrop-blur" onClick={(e) => e.stopPropagation()}>
-            <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Legendas</div>
+          <div className="absolute bottom-full right-2 mb-1 max-h-[min(18rem,55vh)] min-w-48 overflow-y-auto rounded-2xl bg-surface p-2 text-sm" onClick={(e) => e.stopPropagation()}>
+            <div className={menuTitle}>Legendas</div>
             {[{ key: 'off', label: 'Desativadas' }, ...subs].map((t) => (
               <button key={t.key} onClick={() => pickSub(t.key)}
-                className={`block w-full truncate rounded-lg px-3 py-2 text-left transition hover:bg-white/10 ${sub === t.key ? 'font-semibold text-accent-500' : 'text-zinc-200'}`}>{t.label}</button>
+                className={`block w-full truncate rounded-lg px-3 py-2 text-left transition hover:bg-surface2 ${sub === t.key ? 'font-semibold text-accent-text' : ''}`}>{t.label}</button>
             ))}
-            <button onClick={() => fileInput.current?.click()} className="mt-1 block w-full rounded-lg border-t border-white/10 px-3 py-2 text-left text-zinc-300 transition hover:bg-white/10">
+            <button onClick={() => fileInput.current?.click()} className="mt-1 block w-full rounded-lg px-3 py-2 text-left text-muted transition hover:bg-surface2">
               Carregar arquivo (.srt / .vtt)…
             </button>
           </div>
@@ -402,16 +545,22 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
           onChange={(e) => { const f = e.target.files?.[0]; if (f) loadSubFile(f); e.target.value = '' }} />
         {vod && dur > 0 && (
           <input type="range" min={0} max={Math.floor(dur)} value={Math.floor(cur)} onChange={(e) => seekTo(Number(e.target.value))}
-            className="seek mb-1 h-5 w-full cursor-pointer accent-accent-500" aria-label="Posição" />
+            className="seek mb-1 h-5 w-full cursor-pointer accent-accent" aria-label="Posição" />
         )}
-        <div className="flex items-center gap-0.5 sm:gap-1">
+        {live && nowP && (
+          <div className="mb-2 px-1">
+            {expanded && <><div className="font-display text-2xl font-bold tracking-tight md:text-4xl">{nowP.title}</div><div className="mb-3 mt-1 text-sm text-muted">{live.current.name}, {hm(nowP.start)} a {hm(nowP.stop)}</div></>}
+            <Progress value={pct(nowP, live.now)} />
+          </div>
+        )}
+        <div className="flex items-center gap-1 sm:gap-1.5">
           {onPrev && <button className={btn} onClick={onPrev} title="Canal anterior (←)" aria-label="Canal anterior"><SkipBack size={20} /></button>}
-          <button className={btn} onClick={toggle} title="Pausar/Reproduzir (espaço)" aria-label="Pausar ou reproduzir">{playing ? <Pause size={22} fill="white" /> : <Play size={22} fill="white" />}</button>
+          <button className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-accent text-onaccent transition hover:brightness-110 active:scale-95" onClick={toggle} title="Pausar/Reproduzir (espaço)" aria-label="Pausar ou reproduzir">{playing ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" className="ml-0.5" />}</button>
           {onNext && <button className={btn} onClick={onNext} title="Próximo canal (→)" aria-label="Próximo canal"><SkipForward size={20} /></button>}
           {!touch && (
             <span className="ml-1 flex items-center gap-1">
               <button className={btn} onClick={() => setMuted(!muted)} title="Mudo (m)" aria-label="Mudo">{muted || volume === 0 ? <VolumeX size={20} /> : <Volume2 size={20} />}</button>
-              <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : volume} onChange={(e) => { setVolume(Number(e.target.value)); setMuted(false) }} className="w-20 accent-accent-500" aria-label="Volume" />
+              <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : volume} onChange={(e) => { setVolume(Number(e.target.value)); setMuted(false) }} className="w-20 accent-accent" aria-label="Volume" />
             </span>
           )}
           {touch && <button className={btn} onClick={() => setMuted(!muted)} aria-label="Mudo">{muted ? <VolumeX size={20} /> : <Volume2 size={20} />}</button>}
@@ -420,29 +569,46 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
               <button className={btn} onClick={() => seekTo(cur - 10)} title="Voltar 10s (←)" aria-label="Voltar 10 segundos"><RotateCcw size={19} /></button>
               <button className={btn} onClick={() => seekTo(cur + 10)} title="Avançar 10s (→)" aria-label="Avançar 10 segundos"><RotateCw size={19} /></button>
               {goto === null ? (
-                <button onClick={() => setGoto('')} title="Ir para um tempo específico" className="whitespace-nowrap rounded-md px-1.5 text-xs tabular-nums text-zinc-200 hover:bg-white/15 sm:text-sm">{fmt(cur)} / {fmt(dur)}</button>
+                <button onClick={() => setGoto('')} title="Ir para um tempo específico" className="whitespace-nowrap rounded-md px-1.5 text-xs tabular-nums hover:bg-surface2 sm:text-sm">{fmt(cur)} / {fmt(dur)}</button>
               ) : (
                 <form className="flex items-center gap-1" onSubmit={(e) => { e.preventDefault(); const t = parseTime(goto); if (t != null) seekTo(t); setGoto(null) }}>
                   <input autoFocus value={goto} onChange={(e) => setGoto(e.target.value)} onBlur={() => setGoto(null)} placeholder="1:23:45" inputMode="numeric"
-                    className="w-20 rounded-md bg-white/15 px-2 py-1 text-xs tabular-nums outline-none ring-1 ring-accent-500 sm:text-sm" aria-label="Ir para o tempo" />
+                    className="w-20 rounded-md bg-surface2 px-2 py-1 text-xs tabular-nums outline-none sm:text-sm" aria-label="Ir para o tempo" />
                 </form>
               )}
             </>
           )}
           <span className="ml-auto flex items-center gap-0.5 sm:gap-1">
-            {!vod && <button onClick={goLive} className="mr-1 rounded-full bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20" title="Voltar para o ao vivo">Ao vivo</button>}
-            <button className={btn} onClick={onFavorite} title="Favorito" aria-label="Favorito"><Heart size={20} className={favorite ? 'fill-accent-500 text-accent-500' : ''} /></button>
+            {live && expanded && <button className={btn} onClick={() => setDrawer(true)} title="Lista de canais (←)" aria-label="Lista de canais"><List size={20} /></button>}
+            {!vod && <button onClick={goLive} className="mr-1 rounded-xl bg-surface2 px-3 py-2 text-xs font-semibold" title="Voltar para o ao vivo">Ao vivo</button>}
+            <button className={btn} onClick={onFavorite} title="Favorito" aria-label="Favorito"><Heart size={20} className={favorite ? 'fill-accent text-accent-text' : ''} /></button>
             {(vod || subs.length > 0) && (
               <button className={btn} onClick={() => { setCcMenu((m) => !m); setMenu(false) }} title="Legendas" aria-label="Legendas">
-                <Captions size={20} className={sub !== 'off' ? 'text-accent-400' : ''} />
+                <Captions size={20} className={sub !== 'off' ? 'text-accent-text' : ''} />
               </button>
             )}
-            {levels.length > 1 && <button className={btn} onClick={() => { setMenu((m) => !m); setCcMenu(false) }} title="Qualidade" aria-label="Qualidade"><Settings size={20} /></button>}
+            {(res || levels.length > 1 || audios.length > 0) && <button className={btn} onClick={() => { setMenu((m) => !m); setCcMenu(false) }} title="Qualidade e áudio" aria-label="Qualidade e áudio"><Settings size={20} /></button>}
             {typeof document !== 'undefined' && document.pictureInPictureEnabled && !touch && <button className={btn} onClick={pip} title="Picture-in-Picture" aria-label="Picture-in-Picture"><PictureInPicture2 size={20} /></button>}
             <button className={btn} onClick={toggleFs} title="Tela cheia (f)" aria-label="Tela cheia">{expanded ? <Minimize size={20} /> : <Maximize size={20} />}</button>
           </span>
         </div>
       </div>
+      {live && expanded && drawer && (
+        <div data-drawer className="absolute inset-y-0 left-0 z-10 w-full max-w-sm overflow-y-auto bg-canvas p-5 sm:p-8">
+          <h2 className="mb-4 font-display text-2xl font-bold tracking-tight">Canais</h2>
+          {live.list.map((c) => {
+            const on = c.number === live.current.number, p = nowOf(c, live.now)
+            return (
+              <button key={c.id} aria-current={on} onClick={() => { live.onPick(c); setDrawer(false) }}
+                className={`lazy-row focus-inset flex w-full items-center gap-3 rounded-2xl p-2.5 text-left focus-visible:bg-surface2 ${on ? 'bg-surface2' : 'hover:bg-surface'}`}>
+                <NumberTile c={c} on={on} />
+                <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{p?.title ?? c.name}</span><span className="block truncate text-xs text-muted">{p ? c.name : look(c.genre).label}</span></span>
+                {p && <Progress value={pct(p, live.now)} className="w-16 shrink-0" />}
+              </button>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
