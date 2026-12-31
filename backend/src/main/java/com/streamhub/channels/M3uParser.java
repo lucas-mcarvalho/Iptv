@@ -3,19 +3,37 @@ package com.streamhub.channels;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class M3uParser {
     private M3uParser() {}
 
-    record Entry(String name, String logo, String group, String url) {}
+    /** `headers`: cabeçalhos que a própria lista pede para abrir o canal (`#EXTVLCOPT` ou atributos do `#EXTINF`). `tvgId`: canal no guia. */
+    record Entry(String name, String logo, String group, String url, Map<String, String> headers, String tvgId) {
+        Entry(String name, String logo, String group, String url, Map<String, String> headers) { this(name, logo, group, url, headers, null); }
+        Entry(String name, String logo, String group, String url) { this(name, logo, group, url, Map.of()); }
+    }
+
+    private static final Pattern GUIDE = Pattern.compile("(?:x-tvg-url|url-tvg|tvg-url)=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+
+    /** Endereços do guia de programação que a lista informa no cabeçalho `#EXTM3U`. */
+    static List<String> guideUrls(String text) {
+        int end = text.indexOf("#EXTINF");
+        Matcher m = GUIDE.matcher(text.substring(0, end < 0 ? Math.min(text.length(), 8192) : Math.min(end, 64 * 1024)));
+        List<String> out = new ArrayList<>();
+        while (m.find()) for (String u : m.group(1).split("[,\\s]+")) if (u.startsWith("http://") || u.startsWith("https://")) out.add(u);
+        return out;
+    }
 
     private static final Pattern ATTR = Pattern.compile("([A-Za-z0-9_-]+)=\"([^\"]*)\"");
 
     /** Canal ao vivo de painel Xtream: /usuario/senha/123[.ts] ou /live/usuario/senha/123[.ts]. */
     private static final Pattern XTREAM_TS = Pattern.compile("^(https?://[^/?#]+/(?:live/)?[^/?#]+/[^/?#]+/\\d+)(?:\\.ts)?$");
 
+    private static final String VLC_OPTION = "#EXTVLCOPT:";
     private static final Pattern EXTINF = Pattern.compile("EXTINF:");
     private static final Pattern HTTP = Pattern.compile("https?://", Pattern.CASE_INSENSITIVE);
     private static final Pattern BARE_URL = Pattern.compile("https?://[^\\s\"'<>#]+", Pattern.CASE_INSENSITIVE);
@@ -45,13 +63,18 @@ final class M3uParser {
     private static List<Entry> parseLines(String text) {
         List<Entry> out = new ArrayList<>();
         String header = null;
+        Map<String, String> options = new TreeMap<>();
         for (String raw : text.split("\\r?\\n")) {
             String line = raw.trim();
             if (line.startsWith("#EXTINF")) {
                 header = line.substring(Math.min("#EXTINF:".length(), line.length()));
+                options.clear();
+            } else if (line.startsWith(VLC_OPTION)) {
+                String[] kv = line.substring(VLC_OPTION.length()).split("=", 2);
+                if (kv.length == 2) putHeader(options, kv[0], kv[1]);
             } else if (!line.isEmpty() && !line.startsWith("#") && header != null) {
                 int comma = nameComma(header);
-                Entry e = entry(comma >= 0 ? header.substring(0, comma) : header, comma >= 0 ? header.substring(comma + 1) : "", line);
+                Entry e = entry(comma >= 0 ? header.substring(0, comma) : header, comma >= 0 ? header.substring(comma + 1) : "", line, options);
                 if (e != null) out.add(e);
                 header = null;
             }
@@ -105,26 +128,46 @@ final class M3uParser {
         return -1;
     }
 
-    private static Entry entry(String attrs, String rawName, String rawUrl) {
+    /** Só os cabeçalhos que as listas usam; valores com caracteres inválidos em HTTP são ignorados. */
+    private static void putHeader(Map<String, String> headers, String option, String value) {
+        String name = switch (option.trim().toLowerCase()) {
+            case "http-user-agent", "user-agent" -> "User-Agent";
+            case "http-referrer", "http-referer", "referrer", "referer" -> "Referer";
+            case "http-origin" -> "Origin";
+            default -> null;
+        };
+        String v = value.trim();
+        if (name != null && !v.isEmpty() && v.chars().allMatch(c -> c >= 0x20 && c < 0x7F)) headers.put(name, v);
+    }
+
+    private static Entry entry(String attrs, String rawName, String rawUrl) { return entry(attrs, rawName, rawUrl, Map.of()); }
+
+    /** `options`: cabeçalhos das linhas `#EXTVLCOPT`; valem mais que os atributos do `#EXTINF`. */
+    private static Entry entry(String attrs, String rawName, String rawUrl, Map<String, String> options) {
         String url = rawUrl.trim();
         if (!(url.startsWith("http://") || url.startsWith("https://"))) return null;
-        String logo = null, group = null, sub = null;
+        String logo = null, group = null, sub = null, tvgId = null;
+        Map<String, String> headers = new TreeMap<>();
         Matcher m = ATTR.matcher(attrs);
         while (m.find()) {
             String k = m.group(1).toLowerCase();
             if (k.equals("tvg-logo")) logo = m.group(2).trim();
             else if (k.equals("group-title")) group = m.group(2).trim();
+            else if (k.equals("tvg-id")) tvgId = m.group(2).isBlank() ? null : m.group(2).trim();
             else if (k.equals("pltv-subgroup")) sub = m.group(2).trim();
+            else putHeader(headers, k, m.group(2));
         }
         if (logo != null && !(logo.startsWith("http://") || logo.startsWith("https://"))) logo = null;
         if (group != null && group.toLowerCase().contains("xxx")) return null;
+        headers.putAll(options);
         String name = rawName.replaceAll("\\s+", " ").trim();
         // "pltv-subgroup" guarda o nome da série/anime; o item traz só "T01 - EP 09 …" ou "EPISÓDIO 1"
         if (sub != null && !sub.isEmpty() && !IptvCatalog.fold(name).contains(IptvCatalog.fold(sub))
             && IptvCatalog.parseEpisode(name) == null && IptvCatalog.parseEpisode(sub + " " + name) != null) {
             name = sub + " " + name;
         }
-        return new Entry(name.isEmpty() ? "Canal sem nome" : name, logo, group == null || group.isEmpty() ? "Outros" : group, toHls(url));
+        return new Entry(name.isEmpty() ? "Canal sem nome" : name, logo, group == null || group.isEmpty() ? "Outros" : group, toHls(url),
+            headers.isEmpty() ? Map.of() : Map.copyOf(headers), tvgId);
     }
 
     /** O player só toca HLS; esses painéis servem o mesmo canal como .m3u8. */

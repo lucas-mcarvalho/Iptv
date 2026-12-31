@@ -39,6 +39,8 @@ public class ChannelService {
     private static final Pattern URI_ATTR = Pattern.compile("URI=\"([^\"]+)\"");
     private static final int MAX_PLAYLIST_BYTES = 8 * 1024 * 1024;       // playlists HLS
     private static final int MAX_SHORT_LINKS = 30_000;
+    /** Navegador comum: alguns servidores respondem 403 a User-Agents que não conhecem. */
+    private static final String USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
     /** `headers`: cabeçalhos repassados ao navegador (tamanho e faixa, para avançar em vídeos MP4). */
     public record Proxied(int status, String contentType, byte[] body, InputStream stream, Map<String, String> headers) {
@@ -60,14 +62,17 @@ public class ChannelService {
     private final ChannelSourceRepository repo;
     private final AppSettingsService settings;
     private final String secret;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+    /** HTTP/1.1: painéis IPTV não falam HTTP/2, e o pedido de upgrade em http:// só confunde alguns deles. */
+    private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(6))
         .followRedirects(HttpClient.Redirect.NEVER).build();
     private final ConcurrentHashMap<Long, Cached> cache = new ConcurrentHashMap<>();
+    private record Link(String url, Map<String, String> headers) {}
+
     /** Endereços reescritos das playlists HLS, por id curto (LRU): evita links gigantes com tokens longos. */
-    private final java.util.Map<String, String> shortLinks = java.util.Collections.synchronizedMap(
+    private final java.util.Map<String, Link> shortLinks = java.util.Collections.synchronizedMap(
         new java.util.LinkedHashMap<>(1024, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(java.util.Map.Entry<String, String> eldest) { return size() > MAX_SHORT_LINKS; }
+            protected boolean removeEldestEntry(java.util.Map.Entry<String, Link> eldest) { return size() > MAX_SHORT_LINKS; }
         });
 
     public ChannelService(ChannelSourceRepository repo, AppSettingsService settings, @Value("${streamhub.secret}") String secret) {
@@ -110,11 +115,11 @@ public class ChannelService {
 
     public ChannelSource addSource(String name, String url, String origin, String section) { return addSource(name, url, origin, section, "M3U", null, null); }
 
-    /** `kind`: M3U (link), TEXT (lista colada em `content`) ou STALKER (portal em `url` + `mac`). */
+    /** `kind`: M3U (link), TEXT (lista colada em `content`), STALKER (portal em `url` + `mac`) ou EPG (guia XMLTV em `url`). */
     public ChannelSource addSource(String name, String url, String origin, String section, String kind, String mac, String content) {
         if (name == null || name.isBlank()) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Informe um nome");
         String k = kind == null || kind.isBlank() ? "M3U" : kind.trim().toUpperCase();
-        if (!List.of("M3U", "TEXT", "STALKER").contains(k)) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Tipo de lista inválido");
+        if (!List.of("M3U", "TEXT", "STALKER", "EPG").contains(k)) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Tipo de lista inválido");
         url = url == null ? null : url.trim();
         ChannelSource s = new ChannelSource();
         if (k.equals("TEXT")) {
@@ -152,6 +157,7 @@ public class ChannelService {
         if (s.isBuiltin()) throw new ApiException(HttpStatus.BAD_REQUEST, "BUILTIN", "Listas padrão não podem ser removidas");
         repo.delete(s);
         cache.remove(id);
+        guideUrls.remove(id);
         resolved.keySet().removeIf(k -> k.startsWith(id + ":"));
     }
 
@@ -163,26 +169,77 @@ public class ChannelService {
         for (int i = 0; i < entries.size(); i++) {
             M3uParser.Entry e = entries.get(i);
             out.add(new Channel(i, e.name(), e.logo(), e.group().split(";")[0], GenreClassifier.classify(e.group(), e.name()),
-                isHls(e.url()), isDirectVideo(e.url()), playUrl(sourceId, i)));
+                isHls(e.url()), isDirectVideo(e.url()), playUrl(sourceId, i, e.url())));
         }
         return out;
     }
 
-    /** Itens da lista (em cache por 1 h; portais Stalker por 6 h). A mesma instância é devolvida enquanto o cache vale. */
+    private final ConcurrentHashMap<Long, Object> loadLocks = new ConcurrentHashMap<>();
+    private final java.util.Set<Long> refreshing = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Itens da lista (em cache por 1 h; portais Stalker por 6 h). A mesma instância é devolvida enquanto o cache vale.
+     * Vencido o prazo, a lista antiga continua valendo enquanto a nova baixa em segundo plano: listas de dezenas de MB
+     * faziam quem abrisse um canal nessa hora esperar o download inteiro.
+     */
     List<M3uParser.Entry> entries(long sourceId) {
         ChannelSource src = source(sourceId);
         Cached c = cache.get(sourceId);
-        if (c == null || c.expires() < System.currentTimeMillis()) {
-            String kind = src.getKind() == null ? "M3U" : src.getKind();
-            List<M3uParser.Entry> list = switch (kind) {
-                case "TEXT" -> M3uParser.parse(src.getContent() == null ? "" : src.getContent());
-                case "STALKER" -> stalkerEntries(src);
-                default -> linkEntries(src);
-            };
-            c = new Cached(List.copyOf(list), System.currentTimeMillis() + ("STALKER".equals(kind) ? 6 : 1) * 3600_000L);
-            cache.put(sourceId, c);
+        if (c == null) {
+            synchronized (loadLocks.computeIfAbsent(sourceId, k -> new Object())) { // pedidos juntos: um só download
+                c = cache.get(sourceId);
+                if (c == null) {
+                    c = load(src);
+                    cache.put(sourceId, c);
+                }
+            }
+        } else if (c.expires() < System.currentTimeMillis() && refreshing.add(sourceId)) {
+            Cached old = c;
+            Thread.ofVirtual().name("lista-" + sourceId).start(() -> {
+                try {
+                    Cached fresh;
+                    try {
+                        fresh = load(src);
+                    } catch (RuntimeException e) { // servidor da lista fora do ar: segue com a antiga e tenta de novo em 5 min
+                        fresh = new Cached(old.entries(), System.currentTimeMillis() + 5 * 60_000L);
+                    }
+                    cache.replace(sourceId, old, fresh); // se a lista foi removida ou recarregada nesse meio-tempo, não mexe
+                } finally {
+                    refreshing.remove(sourceId);
+                }
+            });
         }
         return c.entries();
+    }
+
+    private Cached load(ChannelSource src) {
+        String kind = src.getKind() == null ? "M3U" : src.getKind();
+        List<M3uParser.Entry> list = switch (kind) {
+            case "EPG" -> List.of();
+            case "TEXT" -> {
+                String text = src.getContent() == null ? "" : src.getContent();
+                guideUrls.put(src.getId(), M3uParser.guideUrls(text));
+                yield M3uParser.parse(text);
+            }
+            case "STALKER" -> stalkerEntries(src);
+            default -> linkEntries(src);
+        };
+        return new Cached(List.copyOf(list), System.currentTimeMillis() + ("STALKER".equals(kind) ? 6 : 1) * 3600_000L);
+    }
+
+    /** Guias que cada lista informa no cabeçalho (conhecidos depois que ela é carregada). */
+    private final ConcurrentHashMap<Long, List<String>> guideUrls = new ConcurrentHashMap<>();
+
+    List<String> guideUrls(long sourceId) { return guideUrls.getOrDefault(sourceId, List.of()); }
+
+    /** Abre um arquivo grande (guia de programação) em fluxo, com a mesma checagem de rede local. */
+    InputStream openStream(String url) throws IOException, InterruptedException {
+        HttpResponse<InputStream> r = open(URI.create(url));
+        if (r.statusCode() >= 400) {
+            r.body().close();
+            throw new IOException("o servidor respondeu " + r.statusCode());
+        }
+        return r.body();
     }
 
     private ChannelSource source(long sourceId) {
@@ -212,6 +269,7 @@ public class ChannelService {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "TOO_SMALL", "Lista pequena demais (" + data.length / 1024 + " KB; mínimo atual: " + min / 1024
                 + " KB). O painel pode ter devolvido uma página de erro.");
         }
+        guideUrls.put(src.getId(), M3uParser.guideUrls(text));
         return M3uParser.parse(text);
     }
 
@@ -237,9 +295,19 @@ public class ChannelService {
         }
     }
 
-    /** Endereço assinado do proxy para o item `index` da lista. */
-    String playUrl(long sourceId, int index) {
-        return "/api/channels/play/" + sourceId + "/" + index + "?t=" + sign("entry:" + sourceId + ":" + index);
+    /** Endereço assinado do proxy para o item `index` da lista; `k` confere se a posição ainda é do mesmo item. */
+    String playUrl(long sourceId, int index, String url) {
+        return "/api/channels/play/" + sourceId + "/" + index + "?t=" + sign("entry:" + sourceId + ":" + index) + "&k=" + entryKey(url);
+    }
+
+    private static String entryKey(String url) { return Integer.toHexString(url.hashCode()); }
+
+    /** Posição do item na lista atual: se ela foi atualizada depois que a tela abriu, a posição pode ser outra. */
+    static int locate(List<M3uParser.Entry> entries, int index, String key) {
+        boolean inside = index >= 0 && index < entries.size();
+        if (key == null || (inside && entryKey(entries.get(index).url()).equals(key))) return inside ? index : -1;
+        for (int i = 0; i < entries.size(); i++) if (entryKey(entries.get(i).url()).equals(key)) return i;
+        return -1;
     }
 
     static boolean isHls(String url) { return url.startsWith(Stalker.ITV) || url.toLowerCase().contains(".m3u8"); }
@@ -266,8 +334,6 @@ public class ChannelService {
     /** Abre a URL seguindo redirecionamentos manualmente, validando cada destino contra SSRF. */
     private HttpResponse<InputStream> open(URI start) throws IOException, InterruptedException { return open(start, null, Map.of()); }
 
-    private HttpResponse<InputStream> open(URI start, String range) throws IOException, InterruptedException { return open(start, range, Map.of()); }
-
     /** Vídeo que a tag &lt;video&gt; toca sem hls.js (filmes e séries das listas). */
     static boolean isDirectVideo(String url) {
         String path = url.split("[?#]", 2)[0].toLowerCase(); // sem URI.create: uma URL malformada não derruba a lista toda
@@ -281,20 +347,27 @@ public class ChannelService {
         for (int hop = 0; hop < 5; hop++) {
             assertPublic(uri);
             HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(25))
-                .header("User-Agent", extra.getOrDefault("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) StreamHub")).header("Accept-Encoding", "identity");
+                .header("User-Agent", extra.getOrDefault("User-Agent", USER_AGENT)).header("Accept-Encoding", "identity");
             extra.forEach((k, v) -> { if (!k.equals("User-Agent")) b.header(k, v); });
             if (range != null) b.header("Range", range);
             HttpRequest req = b.GET().build();
             HttpResponse<InputStream> r = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
             int code = r.statusCode();
             if (code >= 300 && code < 400 && r.headers().firstValue("Location").isPresent()) {
-                r.body().close();
+                discard(r);
                 uri = uri.resolve(r.headers().firstValue("Location").get());
                 continue;
             }
             return r;
         }
         throw new IOException("redirecionamentos demais");
+    }
+
+    /** Lê o corpo (curto) de um redirecionamento até o fim: fechar antes derrubaria a conexão, que o próximo pedido reaproveita. */
+    private static void discard(HttpResponse<InputStream> r) throws IOException {
+        try (InputStream in = r.body()) {
+            if (r.headers().firstValueAsLong("Content-Length").orElse(Long.MAX_VALUE) <= 16 * 1024) in.readAllBytes();
+        }
     }
 
     private static void assertPublic(URI uri) throws IOException {
@@ -313,17 +386,19 @@ public class ChannelService {
     }
 
     /** Entrada de um canal da lista: o endereço original fica só no servidor. */
-    public Proxied proxyEntry(long sourceId, int index, String token, String range) {
+    public Proxied proxyEntry(long sourceId, int index, String token, String key, String range) {
         if (!MessageDigest.isEqual(sign("entry:" + sourceId + ":" + index).getBytes(StandardCharsets.UTF_8), token.getBytes(StandardCharsets.UTF_8))) {
             throw new ApiException(HttpStatus.FORBIDDEN, "BAD_TOKEN", "Assinatura inválida");
         }
         // Abrir um item só precisa das entradas em cache; montar o catálogo inteiro aqui
         // recalculava gêneros e assinaturas de todos os itens a cada reprodução.
         List<M3uParser.Entry> entries = entries(sourceId);
-        if (index < 0 || index >= entries.size()) throw new ApiException(HttpStatus.NOT_FOUND, "NO_CHANNEL", "Canal não encontrado");
-        String url = entries.get(index).url();
-        if (url.startsWith("stalker://")) url = resolveStalker(sourceId, index, url);
-        return proxyUrl(url, range);
+        int at = locate(entries, index, key);
+        if (at < 0) throw new ApiException(HttpStatus.NOT_FOUND, "NO_CHANNEL", "Canal não encontrado");
+        M3uParser.Entry entry = entries.get(at);
+        String url = entry.url();
+        if (url.startsWith("stalker://")) url = resolveStalker(sourceId, at, url);
+        return proxyUrl(url, range, entry.headers());
     }
 
     /** Links resolvidos de portais Stalker (o vídeo pede várias faixas de bytes; não vale um create_link por pedido). */
@@ -354,15 +429,35 @@ public class ChannelService {
 
     /** Itens reescritos das playlists (sub-playlists, segmentos, chaves). */
     public Proxied proxyShort(String id, String range) {
-        String url = shortLinks.get(id);
-        if (url == null) throw new ApiException(HttpStatus.NOT_FOUND, "LINK_EXPIRED", "Link expirado: reabra o canal");
-        return proxyUrl(url, range);
+        Link link = shortLinks.get(id);
+        if (link == null) throw new ApiException(HttpStatus.NOT_FOUND, "LINK_EXPIRED", "Link expirado: reabra o canal");
+        return proxyUrl(link.url(), range, link.headers());
     }
 
-    private Proxied proxyUrl(String url, String range) {
+    /**
+     * Endereço final das playlists cujo servidor redireciona. Os painéis mandam cada canal para outro servidor, e uma
+     * playlist ao vivo é baixada de novo a cada segmento: sem guardar, cada recarga pagava o redirecionamento outra vez.
+     */
+    private final ConcurrentHashMap<String, Resolved> finalUrls = new ConcurrentHashMap<>();
+
+    private Proxied proxyUrl(String url, String range, Map<String, String> extra) {
+        Resolved known = range == null ? finalUrls.get(url) : null;
+        if (known != null && known.expires() > System.currentTimeMillis()) {
+            try {
+                Proxied p = request(url, known.url(), null, extra);
+                if (p.status() == 200 && p.body() != null) return p;
+                if (p.stream() != null) p.stream().close();
+            } catch (ApiException | IOException e) { /* o endereço venceu: volta ao original, abaixo */ }
+        }
+        if (known != null) finalUrls.remove(url, known);
+        return request(url, url, range, extra);
+    }
+
+    /** `url`: endereço da lista ou da playlist; `target`: de onde baixar (o mesmo, ou o destino já conhecido do redirecionamento). */
+    private Proxied request(String url, String target, String range, Map<String, String> extra) {
         try {
-            URI uri = URI.create(url);
-            HttpResponse<InputStream> r = open(uri, range);
+            URI uri = URI.create(target);
+            HttpResponse<InputStream> r = open(uri, range, extra);
             InputStream upstream = r.body();
             if (r.headers().firstValue("Content-Encoding").orElse("").toLowerCase().contains("gzip")) {
                 upstream = new java.util.zip.GZIPInputStream(upstream); // alguns servidores comprimem mesmo sem pedir
@@ -380,7 +475,11 @@ public class ChannelService {
             }
             String text = new String(data, StandardCharsets.UTF_8);
             if (!text.startsWith("#EXTM3U")) return new Proxied(r.statusCode(), type, data, null);
-            return new Proxied(r.statusCode(), "application/vnd.apple.mpegurl", rewrite(text, r.uri()).getBytes(StandardCharsets.UTF_8), null);
+            if (r.statusCode() == 200 && target.equals(url) && !r.uri().equals(uri)) {
+                if (finalUrls.size() > 2000) finalUrls.clear();
+                finalUrls.put(url, new Resolved(r.uri().toString(), System.currentTimeMillis() + 5 * 60_000));
+            }
+            return new Proxied(r.statusCode(), "application/vnd.apple.mpegurl", rewrite(text, r.uri(), extra).getBytes(StandardCharsets.UTF_8), null);
         } catch (ApiException e) {
             throw e;
         } catch (IOException e) {
@@ -392,24 +491,25 @@ public class ChannelService {
     }
 
     /** Reescreve os endereços da playlist HLS para passarem pelo proxy. */
-    private String rewrite(String playlist, URI base) {
+    private String rewrite(String playlist, URI base, Map<String, String> headers) {
         StringBuilder out = new StringBuilder();
         for (String line : playlist.split("\\r?\\n")) {
             if (line.isBlank()) {
                 out.append('\n');
             } else if (line.startsWith("#")) {
                 Matcher m = URI_ATTR.matcher(line);
-                out.append(m.replaceAll(mr -> Matcher.quoteReplacement("URI=\"" + signedUrl(base.resolve(mr.group(1)).toString()) + "\""))).append('\n');
+                out.append(m.replaceAll(mr -> Matcher.quoteReplacement("URI=\"" + signedUrl(base.resolve(mr.group(1)).toString(), headers) + "\""))).append('\n');
             } else {
-                out.append(signedUrl(base.resolve(line.trim()).toString())).append('\n');
+                out.append(signedUrl(base.resolve(line.trim()).toString(), headers)).append('\n');
             }
         }
         return out.toString();
     }
 
-    private String signedUrl(String url) {
-        String id = sign("r:" + url).substring(0, 22);
-        shortLinks.put(id, url);
+    /** `headers`: os mesmos do canal, porque as sub-playlists e os segmentos costumam exigi-los também. */
+    private String signedUrl(String url, Map<String, String> headers) {
+        String id = sign("r:" + url + (headers.isEmpty() ? "" : "\n" + new java.util.TreeMap<>(headers))).substring(0, 22);
+        shortLinks.put(id, new Link(url, headers));
         return "/api/channels/r/" + id;
     }
 

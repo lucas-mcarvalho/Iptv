@@ -56,9 +56,14 @@ public class IptvService {
         this.tmdb = tmdb;
     }
 
-    private IptvCatalog.Index index(long sourceId) {
+    ChannelSource source(long sourceId) {
         ChannelSource src = repo.findById(sourceId).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
         if (!"IPTV".equals(src.getSection())) throw new ApiException(HttpStatus.BAD_REQUEST, "NOT_IPTV", "Esta lista não é uma lista IPTV");
+        return src;
+    }
+
+    IptvCatalog.Index index(long sourceId) {
+        source(sourceId);
         List<M3uParser.Entry> entries = channels.entries(sourceId);
         IptvCatalog.Index idx = indexes.get(sourceId);
         if (idx == null || idx.entries() != entries) { // a lista foi baixada de novo: refaz o índice
@@ -72,7 +77,7 @@ public class IptvService {
         M3uParser.Entry e = idx.entries().get(i);
         String name = "MOVIE".equals(type) ? cleanTitle(e.name()) : e.name();
         return new Item(String.valueOf(i), type, name, e.logo(), e.group(), "MOVIE".equals(type) ? IptvCatalog.year(e.name()) : null,
-            channels.playUrl(sourceId, i), ChannelService.isHls(e.url()), ChannelService.isDirectVideo(e.url()), null);
+            channels.playUrl(sourceId, i, e.url()), ChannelService.isHls(e.url()), ChannelService.isDirectVideo(e.url()), null);
     }
 
     private static Item showItem(IptvCatalog.Show s) {
@@ -187,7 +192,7 @@ public class IptvService {
         if (s == null) throw new ApiException(HttpStatus.NOT_FOUND, "NO_SERIES", "Série não encontrada (a lista pode ter mudado)");
         List<EpisodeView> eps = s.episodes().stream().map(ep -> {
             String url = idx.entries().get(ep.index()).url();
-            return new EpisodeView(String.valueOf(ep.index()), ep.season(), ep.episode(), ep.title(), channels.playUrl(sourceId, ep.index()),
+            return new EpisodeView(String.valueOf(ep.index()), ep.season(), ep.episode(), ep.title(), channels.playUrl(sourceId, ep.index(), url),
                 ChannelService.isHls(url), ChannelService.isDirectVideo(url));
         }).toList();
         return new ShowView(s.key(), s.name(), s.poster(), s.group(), eps);

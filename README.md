@@ -7,22 +7,25 @@ Player web para listas **IPTV** (M3U / Xtream `get.php`, link `.m3u8`, arquivo l
   - **Link**: lista M3U, link de um canal (`.m3u8`) ou de um vídeo (`.mp4`, `.mkv`…).
   - **Arquivo ou texto**: arquivo `.m3u`/`.m3u8` do computador ou conteúdo colado — M3U normal, M3U "achatado" copiado de página/PDF (tudo numa linha, com `pltv-subgroup` como nome da série) ou só links, um por linha.
   - **Portal Stalker/MAG**: o seu portal e o seu MAC; carrega filmes e canais ao vivo.
-- Tela inicial com destaques e fileiras por grupo.
+- **Início** com o que está no ar e fileiras por gênero, **Guia** em grade de horários e **Canais** numerados, com as qualidades do mesmo canal reunidas em um só.
+- **Guia de programação**: adicione um endereço XMLTV (`.xml` ou `.xml.gz`) em *Perfil*. Dá para pedir lembrete de um programa.
+- **Personalização** em *Perfil*: tema de fundo (Escuro, Preto, Preto AMOLED, Claro ou Automático) e cor de destaque, guardados no navegador.
 - **Detalhes** ao abrir um filme ou série: sinopse, gêneros, duração, nota, direção/criação e elenco (via [TMDB](https://www.themoviedb.org), em português).
 - **Versões e qualidade**: versões do mesmo título na lista (ex.: `4K [HDR]`, `[L]` legendado, `[DUB]`) aparecem juntas para escolher; a resolução real do arquivo (ex.: Full HD 1080p) é lida do próprio vídeo.
 - **Legendas** no player: faixas que vierem no vídeo/HLS e arquivos `.srt`/`.vtt` carregados do aparelho.
-- **Salvos**: guarde filmes, séries e canais (coração nos cards e no player) e veja tudo na página *Salvos*, separado por tipo.
+- **Salvos**: guarde filmes, séries e canais (coração nos cards e no player) e veja tudo na página *Favoritos*, separado por tipo.
 - **Continuar assistindo**: filmes e episódios retomam de onde você parou; ao terminar um episódio, a série passa para o próximo.
 - Salvos e progresso ficam no servidor, por lista, e valem em qualquer aparelho.
 - Busca e filtro por grupo em cada seção.
 - Player próprio (HLS e vídeo direto) com troca de canal e tela cheia.
-- Configurações (ícone de engrenagem): tamanho mínimo (KB) e máximo (MB) aceitos ao baixar uma lista e a chave do TMDB.
+- **Qualidade e áudio** no player: resolução, idioma, canais e formato do som, com troca quando a transmissão oferece mais de uma opção (em MP4/MKV o navegador só permite ver).
+- Perfil: tamanho mínimo (KB) e máximo (MB) aceitos ao baixar uma lista e a chave do TMDB.
 
 > Use apenas listas que você tem direito de assistir.
 
 ## Telas
 
-> As capturas usam um catálogo de demonstração (títulos, pôsteres, sinopses e elenco fictícios).
+> As capturas são do visual anterior e usam um catálogo de demonstração (títulos, pôsteres, sinopses e elenco fictícios).
 
 | Detalhes do filme | Detalhes da série |
 | --- | --- |
@@ -57,7 +60,7 @@ cp .env.example .env        # troque APP_ADMIN_PASSWORD e APP_SECRET
 docker compose up -d --build
 ```
 
-Opcional: para sinopse, direção e elenco, crie uma chave gratuita em [themoviedb.org](https://www.themoviedb.org/settings/api) e coloque em `TMDB_API_KEY` no `.env` ou em **Configurações** (ícone de engrenagem) dentro do app.
+Opcional: para sinopse, direção e elenco, crie uma chave gratuita em [themoviedb.org](https://www.themoviedb.org/settings/api) e coloque em `TMDB_API_KEY` no `.env` ou em **Perfil** dentro do app.
 
 Acesse **http://localhost:5174** e entre com `APP_ADMIN_USER` / `APP_ADMIN_PASSWORD` (padrão `admin` / `admin`).
 

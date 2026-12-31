@@ -2,6 +2,7 @@ package com.streamhub.channels;
 
 import java.util.List;
 
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -21,11 +22,11 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 public class ChannelController {
     public record SourceView(Long id, String name, String origin, String url, boolean builtin, int position, String kind) {
         static SourceView of(ChannelSource s) {
-            return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition(), s.getKind() == null ? "M3U" : s.getKind());
+            return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition(), GuideService.isGuide(s) ? "EPG" : s.getKind() == null ? "M3U" : s.getKind());
         }
     }
 
-    /** `kind`: M3U (link), TEXT (`content` colado) ou STALKER (`url` do portal + `mac`). */
+    /** `kind`: M3U (link), TEXT (`content` colado), STALKER (`url` do portal + `mac`) ou EPG (`url` de um guia XMLTV). */
     public record AddSource(String name, String url, String origin, String section, String kind, String mac, String content) {}
 
     private final ChannelService service;
@@ -67,8 +68,9 @@ public class ChannelController {
     /** Públicos e assinados/imprevisíveis: o hls.js e a tag de vídeo não enviam o cabeçalho de autenticação. */
     @GetMapping("/play/{source}/{index}")
     public ResponseEntity<StreamingResponseBody> play(@PathVariable long source, @PathVariable int index, @RequestParam("t") String t,
+                                                      @RequestParam(value = "k", required = false) String k,
                                                       @RequestHeader(value = "Range", required = false) String range) {
-        return respond(service.proxyEntry(source, index, t, range));
+        return respond(service.proxyEntry(source, index, t, k, range));
     }
 
     @GetMapping("/r/{id}")
@@ -76,8 +78,18 @@ public class ChannelController {
         return respond(service.proxyShort(id, range));
     }
 
+    /** Alguns servidores mandam um Content-Type inválido (ex.: "None"); isso não pode derrubar o canal. */
+    static MediaType mediaType(String value) {
+        try {
+            MediaType type = MediaType.parseMediaType(value);
+            return type.isConcrete() ? type : MediaType.APPLICATION_OCTET_STREAM;
+        } catch (InvalidMediaTypeException e) {
+            return MediaType.APPLICATION_OCTET_STREAM;
+        }
+    }
+
     private static ResponseEntity<StreamingResponseBody> respond(ChannelService.Proxied p) {
-        MediaType type = MediaType.parseMediaType(p.contentType());
+        MediaType type = mediaType(p.contentType());
         StreamingResponseBody body = out -> {
             if (p.body() != null) {
                 out.write(p.body());

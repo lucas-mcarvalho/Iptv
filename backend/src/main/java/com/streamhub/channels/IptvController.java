@@ -17,9 +17,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class IptvController {
     private final IptvService service;
     private final IptvLibraryService library;
+    private final LiveService live;
 
-    public IptvController(IptvService service, IptvLibraryService library) {
+    public IptvController(IptvService service, IptvLibraryService library, LiveService live) {
         this.service = service;
+        this.live = live;
         this.library = library;
     }
 
@@ -40,6 +42,20 @@ public class IptvController {
 
     @GetMapping("/{source}/series")
     public IptvService.ShowView series(@PathVariable long source, @RequestParam String key) { return service.show(source, key); }
+
+    // ---------- canais ao vivo e guia ----------
+
+    /** Canais com o programa no ar; com `from` e `to` (ms), a grade desse intervalo. `guide=true`: só os que têm programação. */
+    @GetMapping("/{source}/live")
+    public LiveService.LivePage live(@PathVariable long source, @RequestParam(required = false) String group, @RequestParam(required = false) String genre,
+                                     @RequestParam(required = false) String q, @RequestParam(defaultValue = "false") boolean guide,
+                                     @RequestParam(required = false) Long from, @RequestParam(required = false) Long to,
+                                     @RequestParam(defaultValue = "0") int offset, @RequestParam(defaultValue = "60") int limit) {
+        return live.page(source, group, genre, q, guide, from, to, offset, limit);
+    }
+
+    @GetMapping("/{source}/live/{id}")
+    public LiveService.LiveDetail channel(@PathVariable long source, @PathVariable String id) { return live.detail(source, id); }
 
     // ---------- salvos ----------
 

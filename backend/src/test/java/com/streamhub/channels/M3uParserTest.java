@@ -92,4 +92,20 @@ class M3uParserTest {
         assertEquals(IptvCatalog.Type.LIVE, IptvCatalog.classify(new M3uParser.Entry("Canal", null, "Notícias", Stalker.url("itv", "ffmpeg http://x/ch/1"))));
         assertEquals("ffmpeg http://x/ch/1", Stalker.parse(Stalker.url("itv", "ffmpeg http://x/ch/1")).cmd());
     }
+
+    @Test
+    void readsHeadersRequestedByTheList() {
+        List<M3uParser.Entry> e = M3uParser.parse("#EXTM3U\n"
+            + "#EXTINF:-1 http-referrer=\"https://velho.tv/\" http-user-agent=\"UA 1\",A\n"
+            + "#EXTVLCOPT:http-referrer=https://novo.tv/?a=1\n#EXTVLCOPT:network-caching=1000\nhttps://a.tv/a.m3u8\n"
+            + "#EXTINF:-1,B\nhttps://a.tv/b.m3u8\n");
+        assertEquals(java.util.Map.of("Referer", "https://novo.tv/?a=1", "User-Agent", "UA 1"), e.get(0).headers());
+        assertTrue(e.get(1).headers().isEmpty()); // as opções de um canal não passam para o seguinte
+    }
+
+    @Test
+    void invalidContentTypeDoesNotBreakTheChannel() {
+        assertEquals("application/octet-stream", ChannelController.mediaType("None").toString());
+        assertEquals("video/mp2t", ChannelController.mediaType("video/mp2t").toString());
+    }
 }

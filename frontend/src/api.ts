@@ -120,7 +120,8 @@ export const progressOf = (id: string) => {
 
 export type DownloadFile = { index: number; name: string; size: number; progress: number; selected: boolean }
 
-export type SourceKind = 'M3U' | 'TEXT' | 'STALKER'
+/** `EPG`: guia de programação (XMLTV), não uma lista de canais. */
+export type SourceKind = 'M3U' | 'TEXT' | 'STALKER' | 'EPG'
 export type ChannelSource = { id: number; name: string; origin?: string; url?: string; builtin: boolean; position: number; kind?: SourceKind }
 export type Channel = { id: number; name: string; logo?: string; group: string; genres: string[]; hls: boolean; direct: boolean; playUrl: string }
 
@@ -147,6 +148,18 @@ export type IptvInfo = {
 export type IptvDetails = {
   type: IptvType; id: string; title: string; year?: number; versions: IptvVersion[]; info?: IptvInfo | null; metadata: boolean; metadataError?: string | null
 }
+/** Programa do guia; horários em milissegundos. */
+export type Programme = { start: number; stop: number; title: string; sub?: string; desc?: string; image?: string; category?: string }
+/** Canal ao vivo: as várias qualidades do mesmo canal contam como um (`variants`). `fullName` é o nome como está na lista. */
+export type LiveChannel = {
+  id: string; number: number; name: string; fullName: string; logo?: string; group: string; genre: string; playUrl: string; hls: boolean; direct: boolean
+  guide: boolean; variants: number; programmes: Programme[]
+}
+export type GroupCount = { name: string; count: number }
+export type GuideState = { loading: boolean; guides: number; error?: string | null }
+export type LivePage = { total: number; items: LiveChannel[]; genres: GroupCount[]; groups: GroupCount[]; guide: GuideState }
+export type LiveVariant = { id: string; label: string; playUrl: string; hls: boolean; direct: boolean }
+export type LiveDetail = { channel: LiveChannel; variants: LiveVariant[] }
 export type TmdbStatus = { configured: boolean; fromEnv: boolean }
 /** Limites de tamanho das listas; `minMb`/`maxMb` são a faixa permitida para `maxListMb`. */
 export type ListLimits = { minListKb: number; maxListMb: number; minMb: number; maxMb: number; defaultMb: number }

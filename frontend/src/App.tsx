@@ -1,96 +1,103 @@
-import { useEffect, useState } from 'react'
-import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { useEffect, useState, type FormEvent } from 'react'
+import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { Film, Heart, Home, ListVideo, LogOut, type LucideIcon, MonitorPlay, Radio, Settings as SettingsIcon } from 'lucide-react'
+import { CalendarDays, Clapperboard, Heart, Home as HomeIcon, Search, Tv, User, type LucideIcon } from 'lucide-react'
 import { api, ApiError, auth } from './api'
-import Settings from './components/Settings'
+import { Logo, Splash } from './components/Logo'
 import { ToastProvider } from './components/Toast'
-import { btn, input } from './components/ui'
-import Iptv from './pages/Iptv'
+import { btn, Empty, input, Notice, Spinner } from './components/ui'
+import { useArrowFocus } from './lib'
+import Browse from './pages/Browse'
+import Channels from './pages/Channels'
+import Guide from './pages/Guide'
+import Home from './pages/Home'
+import Profile from './pages/Profile'
+import Saved from './pages/Saved'
+import SearchPage from './pages/SearchPage'
+import Watch from './pages/Watch'
+import { IptvProvider, useIptv } from './state/Iptv'
 
 function Login({ onDone }: { onDone: () => void }) {
   const [user, setUser] = useState('admin')
   const [pass, setPass] = useState('')
   const [err, setErr] = useState('')
-  const submit = async (e: React.FormEvent) => {
+  const [busy, setBusy] = useState(false)
+  const submit = async (e: FormEvent) => {
     e.preventDefault()
+    setBusy(true)
     auth.set(user, pass)
     try { await api('/channels/sources?section=IPTV'); onDone() } catch (e) {
       auth.clear()
-      setErr(e instanceof ApiError && e.status === 401 ? 'Usuário ou senha inválidos'
-        : 'Servidor indisponível. Se ele acabou de iniciar, aguarde alguns segundos e tente de novo.')
-    }
+      setErr(e instanceof ApiError && e.status === 401 ? 'Usuário ou senha inválidos.' : 'Servidor indisponível. Se ele acabou de iniciar, aguarde alguns segundos e tente de novo.')
+    } finally { setBusy(false) }
   }
   return (
-    <div className="flex min-h-screen items-center justify-center p-4">
-      <motion.form onSubmit={submit} initial={{ opacity: 0, y: 30, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ type: 'spring', damping: 20 }}
-        className="glass w-full max-w-sm space-y-4 rounded-3xl p-8 shadow-2xl">
-        <div className="mb-2 flex items-center gap-3">
-          <span className="grid h-11 w-11 place-items-center rounded-xl bg-gradient-to-br from-accent-500 to-glow shadow-lg shadow-accent-600/40"><MonitorPlay size={22} /></span>
-          <h1 className="text-3xl font-extrabold tracking-tight">StreamHub <span className="text-accent-500">IPTV</span></h1>
-        </div>
-        <input className={input} value={user} onChange={(e) => setUser(e.target.value)} placeholder="Usuário" />
-        <input className={input} type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="Senha" autoFocus />
-        {err && <motion.p initial={{ x: -8 }} animate={{ x: [-8, 8, -4, 0] }} className="text-sm text-red-400">{err}</motion.p>}
-        <button className={btn + ' w-full py-2.5'}>Entrar</button>
-      </motion.form>
+    <div className="grid min-h-dvh lg:grid-cols-[1.1fr_1fr]">
+      <div className="relative hidden overflow-hidden lg:block">
+        <img src="/scenes/noticias.svg" alt="" className="absolute inset-0 h-full w-full object-cover" />
+        <div className="absolute inset-0 bg-gradient-to-t from-canvas via-canvas/50 to-canvas/20" /><div className="absolute inset-0 bg-gradient-to-r from-transparent to-canvas" />
+        <h2 className="absolute bottom-0 p-14 font-display text-6xl font-bold leading-[1.02] tracking-tight xl:text-7xl">Seus canais<br />em um só lugar</h2>
+      </div>
+      <div className="flex items-center justify-center p-6">
+        <form onSubmit={submit} className="w-full max-w-sm">
+          <Logo big />
+          <label className="mt-10 block text-sm font-semibold">Usuário<input className={input + ' mt-1.5 py-3 font-normal'} value={user} onChange={(e) => setUser(e.target.value)} autoComplete="username" /></label>
+          <label className="mt-4 block text-sm font-semibold">Senha<input className={input + ' mt-1.5 py-3 font-normal'} type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="current-password" autoFocus /></label>
+          {err && <p role="alert" className="mt-4 text-sm font-semibold text-bad">{err}</p>}
+          <button className={btn + ' mt-6 w-full py-3.5'} disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
+        </form>
+      </div>
     </div>
   )
 }
 
-const NAV: { to: string; label: string; icon: LucideIcon }[] = [
-  { to: '/', label: 'Início', icon: Home },
-  { to: '/movies', label: 'Filmes', icon: Film },
-  { to: '/series', label: 'Séries', icon: ListVideo },
-  { to: '/live', label: 'Ao vivo', icon: Radio },
-  { to: '/saved', label: 'Salvos', icon: Heart },
-]
+const TOP: [string, string][] = [['/', 'Início'], ['/guide', 'Guia'], ['/channels', 'Canais'], ['/movies', 'Filmes'], ['/series', 'Séries'], ['/saved', 'Favoritos']]
+const BOTTOM: [string, string, LucideIcon][] = [['/', 'Início', HomeIcon], ['/guide', 'Guia', CalendarDays], ['/channels', 'Canais', Tv], ['/search', 'Buscar', Search], ['/profile', 'Perfil', User]]
+/** No celular, o que não cabe na barra de baixo fica no topo do Início. */
+const EXTRA: [string, string, LucideIcon][] = [['/channels', 'Canais', Tv], ['/movies', 'Filmes', Clapperboard], ['/series', 'Séries', Clapperboard], ['/saved', 'Favoritos', Heart]]
 
-function Layout({ onLogout }: { onLogout: () => void }) {
-  const loc = useLocation()
-  const go = useNavigate()
-  const [scrolled, setScrolled] = useState(false)
-  const [settings, setSettings] = useState(false)
-  useEffect(() => {
-    const f = () => setScrolled(window.scrollY > 60)
-    f()
-    window.addEventListener('scroll', f, { passive: true })
-    return () => window.removeEventListener('scroll', f)
-  }, [])
+function Layout() {
+  useArrowFocus()
+  const loc = useLocation(), go = useNavigate()
+  const { src, source, setAdding } = useIptv()
+  const [q, setQ] = useState('')
+  useEffect(() => { window.scrollTo(0, 0) }, [loc.pathname])
   const home = loc.pathname === '/'
+  const free = loc.pathname === '/profile'
   return (
-    <div className="min-h-screen">
-      <header className="fixed inset-x-0 top-0 z-40 grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-3 py-3 md:px-8">
-        <div className="flex items-center">
-          <button onClick={() => go('/')} title="Início" className="flex items-center gap-2">
-            <span className="grid h-10 w-10 place-items-center rounded-full bg-accent-500 text-white shadow-lg shadow-accent-500/30 transition hover:scale-105"><MonitorPlay size={18} /></span>
-            <span className="hidden text-lg font-extrabold tracking-tight lg:inline">StreamHub <span className="text-accent-400">IPTV</span></span>
-          </button>
+    <div className="min-h-dvh pb-24 md:pb-10">
+      <header className="fixed inset-x-0 top-0 z-50 hidden h-[4.5rem] bg-nav md:block">
+        <div className="mx-auto flex h-full max-w-[1500px] items-center gap-6 px-8 lg:gap-8">
+          <Link to="/" className="rounded-lg"><Logo /></Link>
+          <nav className="flex h-full items-center gap-0.5" aria-label="Principal">
+            {TOP.map(([to, label]) => (
+              <NavLink key={to} to={to} end={to === '/'} className={({ isActive }) => `focus-inset relative flex h-full items-center rounded-lg px-2.5 text-sm font-semibold transition lg:px-3 ${isActive ? 'text-fg' : 'text-muted hover:text-fg'}`}>
+                {({ isActive }) => <>{label}{isActive && <motion.span layoutId="nav" className="absolute inset-x-2.5 bottom-0 h-1 rounded-t bg-accent lg:inset-x-3" />}</>}
+              </NavLink>
+            ))}
+          </nav>
+          <form className="relative ml-auto hidden w-64 xl:block" onSubmit={(e) => { e.preventDefault(); if (q.trim()) { go(`/search?q=${encodeURIComponent(q.trim())}`); setQ('') } }}>
+            <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted" /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Canal, programa ou filme" aria-label="Buscar" className={input + ' pl-10'} />
+          </form>
+          <Link to="/search" aria-label="Buscar" className="ml-auto grid h-10 w-10 shrink-0 place-items-center rounded-full bg-surface2 xl:hidden"><Search size={17} /></Link>
+          <Link to="/profile" aria-label="Perfil" title="Perfil" className={`-ml-3 grid h-10 w-10 shrink-0 place-items-center rounded-full transition lg:-ml-4 ${free ? 'bg-accent text-onaccent' : 'bg-surface2 hover:bg-line'}`}><User size={17} /></Link>
         </div>
-        <nav className="flex items-center gap-0.5 rounded-2xl border border-white/10 bg-black/50 px-1.5 py-1.5 shadow-xl backdrop-blur-xl">
-          {NAV.map((n) => {
-            const active = loc.pathname === n.to
-            return (
-              <Link key={n.to} to={n.to} className="relative rounded-xl px-2.5 py-2 text-sm font-semibold md:px-3.5">
-                <span className={`relative z-10 flex items-center gap-2 transition ${active ? 'text-white' : 'text-zinc-400 hover:text-white'}`}><n.icon size={16} /><span className="hidden md:inline">{n.label}</span></span>
-                {active && <motion.span layoutId="nav-underline" className="absolute inset-x-2 -bottom-0.5 h-0.5 rounded-full bg-accent-500" />}
-              </Link>
-            )
-          })}
-        </nav>
-        <div className="flex items-center justify-end gap-2">
-          <button onClick={() => setSettings(true)} title="Configurações" className="grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-black/40 text-zinc-300 backdrop-blur transition hover:border-accent-500 hover:text-accent-400"><SettingsIcon size={16} /></button>
-          <button onClick={() => { auth.clear(); onLogout() }} title="Sair" className="grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-black/40 text-zinc-300 backdrop-blur transition hover:border-accent-500 hover:text-accent-400"><LogOut size={16} /></button>
-        </div>
-        <div className={`pointer-events-none absolute inset-x-0 top-0 -z-10 h-24 bg-gradient-to-b from-canvas via-canvas/80 to-transparent transition-opacity duration-300 ${!home || scrolled ? 'opacity-100' : 'opacity-0'}`} />
       </header>
-      <main className={home ? '' : 'mx-auto max-w-[1500px] px-4 pb-12 pt-24 md:px-8'}>
-        <motion.div key={loc.pathname} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
-          <Outlet />
-        </motion.div>
+      {home && source != null && <nav aria-label="Catálogo" className="no-scrollbar absolute inset-x-0 top-0 z-30 flex gap-2 overflow-x-auto px-4 pt-[max(1rem,env(safe-area-inset-top))] md:hidden">
+        {EXTRA.map(([to, label, Icon]) => <Link key={to} to={to} className="flex shrink-0 items-center gap-1.5 rounded-xl bg-nav/80 px-3 py-2 text-sm font-semibold"><Icon size={15} />{label}</Link>)}
+      </nav>}
+      <main className={home && source != null ? 'md:pt-[4.5rem]' : 'mx-auto max-w-[1500px] px-4 pt-5 md:px-8 md:pt-24'}>
+        {src.error && <div className="mb-6"><Notice text={src.error} /></div>}
+        {source != null || free ? <Outlet key={source} /> : src.loading ? <Spinner />
+          : <Empty title="Adicione sua lista" text="Cole o link M3U, envie o arquivo ou use um portal Stalker/MAG. Canais, filmes e séries são separados sozinhos."><button className={btn} onClick={() => setAdding(true)}>Adicionar lista</button></Empty>}
       </main>
-      {settings && <Settings onClose={() => setSettings(false)} />}
-      <footer className="border-t border-line/70 px-5 py-4 text-xs text-zinc-500 md:px-10">Use apenas listas IPTV que você tem direito de assistir.</footer>
+      <nav className="fixed inset-x-0 bottom-0 z-50 flex bg-nav pb-[env(safe-area-inset-bottom)] md:hidden" aria-label="Principal">
+        {BOTTOM.map(([to, label, Icon]) => (
+          <NavLink key={to} to={to} end={to === '/'} className={({ isActive }) => `focus-inset relative flex flex-1 flex-col items-center gap-1 pb-3 pt-3.5 text-[11px] font-semibold ${isActive ? 'text-accent-text' : 'text-muted'}`}>
+            {({ isActive }) => <>{isActive && <motion.span layoutId="tab" className="absolute top-0 h-1 w-9 rounded-b bg-accent" />}<Icon size={21} />{label}</>}
+          </NavLink>
+        ))}
+      </nav>
     </div>
   )
 }
@@ -102,21 +109,30 @@ export default function App() {
     window.addEventListener('streamhub:logout', h)
     return () => window.removeEventListener('streamhub:logout', h)
   }, [])
-  if (!logged) return <ToastProvider><Login onDone={() => setLogged(true)} /></ToastProvider>
   return (
     <ToastProvider>
-      <BrowserRouter>
-        <Routes>
-          <Route element={<Layout onLogout={() => setLogged(false)} />}>
-            <Route index element={<Iptv view="home" />} />
-            <Route path="movies" element={<Iptv view="MOVIE" />} />
-            <Route path="series" element={<Iptv view="SERIES" />} />
-            <Route path="live" element={<Iptv view="LIVE" />} />
-            <Route path="saved" element={<Iptv view="saved" />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
+      <Splash />
+      {!logged ? <Login onDone={() => setLogged(true)} /> : (
+        <BrowserRouter>
+          <IptvProvider>
+            <Routes>
+              <Route element={<Layout />}>
+                <Route index element={<Home />} />
+                <Route path="guide" element={<Guide />} />
+                <Route path="channels" element={<Channels />} />
+                <Route path="watch/:id" element={<Watch />} />
+                <Route path="movies" element={<Browse key="MOVIE" type="MOVIE" />} />
+                <Route path="series" element={<Browse key="SERIES" type="SERIES" />} />
+                <Route path="saved" element={<Saved />} />
+                <Route path="search" element={<SearchPage />} />
+                <Route path="profile" element={<Profile />} />
+                <Route path="live" element={<Navigate to="/channels" replace />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Route>
+            </Routes>
+          </IptvProvider>
+        </BrowserRouter>
+      )}
     </ToastProvider>
   )
 }
