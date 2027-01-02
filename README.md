@@ -3,6 +3,8 @@
 Player web para listas **IPTV** (M3U / Xtream `get.php`, link `.m3u8`, arquivo local e portal Stalker/MAG). Separado do StreamHub principal (filmes, séries e animes).
 
 - Adicione uma ou mais listas M3U; os itens são separados em **Filmes**, **Séries** (com temporadas e episódios) e **Canais ao vivo**.
+- **Várias listas ao mesmo tempo**: os canais de todas as listas ligadas aparecem juntos, e o mesmo canal (mesmo escrito de outro jeito) vira um só. Ao abrir, o servidor testa as opções e toca a melhor; se ela cair ou travar, o player passa sozinho para outra. A lista em uso aparece sobre o vídeo, e dá para escolher à mão em *Lista, qualidade e áudio*. Cada conta é testada uma vez por vez, para respeitar o limite de telas.
+- Em *Perfil*, cada lista pode ser editada, desligada (sem perder nada) ou removida. A lista marcada é a dos filmes e séries.
 - Tipos de fonte ao adicionar uma lista:
   - **Link**: lista M3U, link de um canal (`.m3u8`) ou de um vídeo (`.mp4`, `.mkv`…).
   - **Arquivo ou texto**: arquivo `.m3u`/`.m3u8` do computador ou conteúdo colado — M3U normal, M3U "achatado" copiado de página/PDF (tudo numa linha, com `pltv-subgroup` como nome da série) ou só links, um por linha.
@@ -15,7 +17,7 @@ Player web para listas **IPTV** (M3U / Xtream `get.php`, link `.m3u8`, arquivo l
 - **Legendas** no player: faixas que vierem no vídeo/HLS e arquivos `.srt`/`.vtt` carregados do aparelho.
 - **Salvos**: guarde filmes, séries e canais (coração nos cards e no player) e veja tudo na página *Favoritos*, separado por tipo.
 - **Continuar assistindo**: filmes e episódios retomam de onde você parou; ao terminar um episódio, a série passa para o próximo.
-- Salvos e progresso ficam no servidor, por lista, e valem em qualquer aparelho.
+- Salvos e progresso ficam no servidor e valem em qualquer aparelho. Canais salvos valem em todas as listas; filmes e séries, por lista.
 - Busca e filtro por grupo em cada seção.
 - Player próprio (HLS e vídeo direto) com troca de canal e tela cheia.
 - **Qualidade e áudio** no player: resolução, idioma, canais e formato do som, com troca quando a transmissão oferece mais de uma opção (em MP4/MKV o navegador só permite ver).

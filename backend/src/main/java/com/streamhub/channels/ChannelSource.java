@@ -24,6 +24,8 @@ public class ChannelSource {
     /** De onde vem a lista (ex.: "iptv-org · Brasil"). */
     private String origin;
     private int position = 100;
+    /** Desligada: continua cadastrada, mas os canais dela não aparecem nem são usados. */
+    private boolean enabled = true;
     /** "TV" (página TV ao vivo) ou "IPTV" (modo IPTV: filmes, séries e canais). */
     private String section = "TV";
     /** "M3U" (link: lista, .m3u8 de um canal ou vídeo direto), "TEXT" (lista colada) ou "STALKER" (portal + MAC). */

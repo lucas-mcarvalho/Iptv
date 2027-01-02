@@ -7,8 +7,9 @@ import { NumberTile, UpNext } from '../components/Cards'
 import LivePlayer from '../components/LivePlayer'
 import { btnGhost, Notice, Pill, Pills, Skeleton } from '../components/ui'
 import { useAsync } from '../hooks'
-import { hm, liveAsChannel, look, nowOf, useNow } from '../lib'
+import { hm, liveAsChannel, look, nowOf, optionLabel, useNow } from '../lib'
 import { liveItem, useIptv } from '../state/Iptv'
+import { useBest } from '../state/useBest'
 
 export default function Watch() {
   const { id = '' } = useParams()
@@ -23,7 +24,10 @@ export default function Watch() {
   // o canal da lista já aparece enquanto a programação completa carrega
   const d = detail.data?.channel.id === id ? detail.data : null
   const current: LiveChannel | undefined = d?.channel ?? list.find((c) => c.id === id)
-  const player = useMemo(() => (current ? liveAsChannel(current) : null), [current?.playUrl]) // eslint-disable-line react-hooks/exhaustive-deps
+  const best = useBest(source, d)
+  // enquanto procura a melhor lista não há endereço: o player espera
+  const player = useMemo(() => (current ? { ...liveAsChannel(current), playUrl: best.option?.playUrl ?? '', hls: best.option?.hls ?? true, direct: best.option?.direct ?? false } : null),
+    [current?.main, best.option?.playUrl]) // eslint-disable-line react-hooks/exhaustive-deps
   const pick = (c: { id: string }) => go(`/watch/${c.id}${genre ? `?genre=${encodeURIComponent(genre)}` : ''}`, { replace: true })
   const at = list.findIndex((c) => c.number === current?.number)
   const step = (n: number) => list.length && pick(list[((at < 0 ? 0 : at + n) + list.length) % list.length])
@@ -47,7 +51,7 @@ export default function Watch() {
       <div className="min-w-0">
         <div className="-mx-4 sm:mx-0">
           {player && current ? <LivePlayer channel={player} favorite={fav} onFavorite={() => lib.toggle(liveItem(current))} onPrev={list.length > 1 ? () => step(-1) : undefined} onNext={list.length > 1 ? () => step(1) : undefined}
-            live={{ current, list, now, onPick: pick }} /> : detail.error ? <div className="px-4 sm:px-0"><Notice text={detail.error} /></div> : <Skeleton className="aspect-video sm:rounded-3xl" />}
+            live={{ current, list, now, onPick: pick, best }} /> : detail.error ? <div className="px-4 sm:px-0"><Notice text={detail.error} /></div> : <Skeleton className="aspect-video sm:rounded-3xl" />}
         </div>
         {current && (
           <>
@@ -61,9 +65,12 @@ export default function Watch() {
               </div>
             </div>
             {p?.desc && <p className="mt-4 max-w-3xl text-sm leading-relaxed text-fg/85 md:text-[15px]">{p.desc}</p>}
-            {d && d.variants.length > 1 && (
-              <section className="mt-6"><h2 className="mb-2 font-display text-lg font-bold tracking-tight">Versões deste canal</h2>
-                <Pills>{d.variants.map((v) => <Pill key={v.id} active={v.id === id} onClick={() => pick(v)}>{v.label}</Pill>)}</Pills></section>
+            {best.options.length > 1 && (
+              <section className="mt-6"><h2 className="mb-2 font-display text-lg font-bold tracking-tight">{best.lists > 1 ? 'Lista e qualidade' : 'Versões deste canal'}</h2>
+                <Pills>
+                  <Pill active={!best.manual} onClick={best.auto}>Automático</Pill>
+                  {best.options.map((v) => <Pill key={v.id} active={best.manual && v.id === best.option?.id} onClick={() => best.pick(v.id)}>{optionLabel(v, best.lists)}{!best.manual && v.id === best.option?.id ? ' (em uso)' : ''}</Pill>)}
+                </Pills></section>
             )}
             {next.length > 0 && <section className="mt-7"><h2 className="mb-3 font-display text-xl font-bold tracking-tight">A seguir em {current.name}</h2><div className="grid gap-2 xl:grid-cols-2">{next.map((x) => <UpNext key={x.start} c={current} p={x} />)}</div></section>}
           </>

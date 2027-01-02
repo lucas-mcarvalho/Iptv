@@ -2,11 +2,14 @@ package com.streamhub.channels;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -39,6 +42,7 @@ public class ChannelService {
     private static final Pattern URI_ATTR = Pattern.compile("URI=\"([^\"]+)\"");
     private static final int MAX_PLAYLIST_BYTES = 8 * 1024 * 1024;       // playlists HLS
     private static final int MAX_SHORT_LINKS = 30_000;
+    private static final int TIMEOUT_MS = 25_000;
     /** Navegador comum: alguns servidores respondem 403 a User-Agents que não conhecem. */
     private static final String USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -152,13 +156,33 @@ public class ChannelService {
         return repo.save(s);
     }
 
-    public void deleteSource(long id) {
-        ChannelSource s = repo.findById(id).orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NO_SOURCE", "Lista não encontrada"));
-        if (s.isBuiltin()) throw new ApiException(HttpStatus.BAD_REQUEST, "BUILTIN", "Listas padrão não podem ser removidas");
-        repo.delete(s);
+    /** Nome, endereço e se a lista está ligada; o que vier vazio (`null`) continua como está. */
+    public ChannelSource updateSource(long id, String name, String url, Boolean enabled) {
+        ChannelSource s = source(id);
+        if (name != null && !name.isBlank()) s.setName(name.trim());
+        if (enabled != null) s.setEnabled(enabled);
+        boolean moved = url != null && !url.isBlank() && !url.trim().equals(s.getUrl());
+        if (moved) {
+            if ("TEXT".equals(s.getKind())) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Esta lista foi colada e não tem endereço");
+            if (!url.trim().matches("https?://.+")) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "A URL precisa começar com http:// ou https://");
+            s.setUrl(url.trim());
+        }
+        s = repo.save(s);
+        if (moved) forget(id);
+        return s;
+    }
+
+    private void forget(long id) {
         cache.remove(id);
         guideUrls.remove(id);
         resolved.keySet().removeIf(k -> k.startsWith(id + ":"));
+    }
+
+    public void deleteSource(long id) {
+        ChannelSource s = source(id);
+        if (s.isBuiltin()) throw new ApiException(HttpStatus.BAD_REQUEST, "BUILTIN", "Listas padrão não podem ser removidas");
+        repo.delete(s);
+        forget(id);
     }
 
     // ---------- canais ----------
@@ -173,6 +197,9 @@ public class ChannelService {
         }
         return out;
     }
+
+    /** A lista já foi baixada? (Sem isso, abri-la pode levar o tempo do download.) */
+    boolean loaded(long sourceId) { return cache.containsKey(sourceId); }
 
     private final ConcurrentHashMap<Long, Object> loadLocks = new ConcurrentHashMap<>();
     private final java.util.Set<Long> refreshing = ConcurrentHashMap.newKeySet();
@@ -287,8 +314,10 @@ public class ChannelService {
     }
 
     /** GET com cabeçalhos próprios (portal Stalker), passando pela mesma checagem de rede local. */
-    String getText(String url, Map<String, String> headers) throws IOException, InterruptedException {
-        HttpResponse<InputStream> r = open(URI.create(url), null, headers);
+    String getText(String url, Map<String, String> headers) throws IOException, InterruptedException { return getText(url, headers, TIMEOUT_MS); }
+
+    String getText(String url, Map<String, String> headers, int timeoutMs) throws IOException, InterruptedException {
+        HttpResponse<InputStream> r = open(URI.create(url), null, headers, timeoutMs);
         try (InputStream in = r.body()) {
             if (r.statusCode() >= 400) throw new IOException("portal respondeu " + r.statusCode());
             return new String(in.readNBytes(MAX_PLAYLIST_BYTES), StandardCharsets.UTF_8);
@@ -343,10 +372,16 @@ public class ChannelService {
     }
 
     private HttpResponse<InputStream> open(URI start, String range, Map<String, String> extra) throws IOException, InterruptedException {
+        return open(start, range, extra, TIMEOUT_MS);
+    }
+
+    /** `timeoutMs`: espera pela resposta, somando os redirecionamentos. */
+    private HttpResponse<InputStream> open(URI start, String range, Map<String, String> extra, int timeoutMs) throws IOException, InterruptedException {
+        long until = System.nanoTime() + timeoutMs * 1_000_000L;
         URI uri = start;
         for (int hop = 0; hop < 5; hop++) {
-            assertPublic(uri);
-            HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(25))
+            checkAddress(uri);
+            HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofNanos(Math.max(1_000_000, until - System.nanoTime())))
                 .header("User-Agent", extra.getOrDefault("User-Agent", USER_AGENT)).header("Accept-Encoding", "identity");
             extra.forEach((k, v) -> { if (!k.equals("User-Agent")) b.header(k, v); });
             if (range != null) b.header("Range", range);
@@ -369,6 +404,9 @@ public class ChannelService {
             if (r.headers().firstValueAsLong("Content-Length").orElse(Long.MAX_VALUE) <= 16 * 1024) in.readAllBytes();
         }
     }
+
+    /** Nos testes, os servidores são locais. */
+    void checkAddress(URI uri) throws IOException { assertPublic(uri); }
 
     private static void assertPublic(URI uri) throws IOException {
         String scheme = uri.getScheme();
@@ -427,6 +465,108 @@ public class ChannelService {
         }
     }
 
+    // ---------- teste de um canal ----------
+
+    /**
+     * O canal abre agora? Faz o mesmo caminho do player: playlist, qualidade e o começo do último pedaço de vídeo. Nada
+     * fica aberto no fim. `url` confere se a posição ainda é do mesmo canal.
+     */
+    Race.Check probe(long sourceId, int index, String url, int limitMs) throws InterruptedException {
+        long start = System.nanoTime(), until = start + limitMs * 1_000_000L;
+        List<M3uParser.Entry> entries = entries(sourceId);
+        int at = locate(entries, index, entryKey(url));
+        if (at < 0) return Race.Check.bad(false);
+        M3uParser.Entry e = entries.get(at);
+        try {
+            String from = url.startsWith("stalker://") ? resolveStalker(sourceId, at, url) : url;
+            HttpResponse<InputStream> r = open(URI.create(from), null, e.headers(), left(until));
+            String text;
+            try (InputStream in = r.body(); Cut cut = closeAt(in, until)) {
+                if (r.statusCode() >= 400) return Race.Check.bad(false);
+                byte[] head = in.readNBytes(7);
+                if (!new String(head, StandardCharsets.UTF_8).equals("#EXTM3U")) {
+                    // vídeo direto: o navegador só toca os formatos conhecidos
+                    return isDirectVideo(url) && !isHls(url) && video(head) ? Race.Check.ok(new Race.Signal(ms(start), 0, true)) : Race.Check.bad(false);
+                }
+                text = new String(in.readNBytes(MAX_PLAYLIST_BYTES), StandardCharsets.UTF_8);
+            }
+            if (!r.uri().toString().equals(from)) rememberFinal(from, r.uri().toString()); // o player aproveita o mesmo endereço
+            URI base = r.uri();
+            String sub = streamOf(text);
+            if (sub != null) {
+                HttpResponse<InputStream> r2 = open(base.resolve(sub), null, e.headers(), left(until));
+                try (InputStream in = r2.body(); Cut cut = closeAt(in, until)) {
+                    if (r2.statusCode() >= 400) return Race.Check.bad(false);
+                    text = new String(in.readNBytes(MAX_PLAYLIST_BYTES), StandardCharsets.UTF_8);
+                    base = r2.uri();
+                }
+            }
+            String piece = lastPiece(text);
+            if (piece == null) return Race.Check.bad(false);
+            HttpResponse<InputStream> r3 = open(base.resolve(piece), null, e.headers(), left(until));
+            try (InputStream in = r3.body(); Cut cut = closeAt(in, until)) {
+                if (r3.statusCode() >= 400) return Race.Check.bad(false);
+                long t = System.nanoTime();
+                byte[] data = in.readNBytes(PROBE_BYTES);
+                if (!video(data)) return Race.Check.bad(false);
+                long took = Math.max(1, (System.nanoTime() - t) / 1_000_000);
+                int kbps = data.length < PROBE_BYTES ? 0 : (int) Math.min(Integer.MAX_VALUE, data.length * 8L / took);
+                return Race.Check.ok(new Race.Signal(ms(start), kbps, text.contains("#EXT-X-ENDLIST")));
+            }
+        } catch (ApiException | IllegalArgumentException x) {
+            return Race.Check.bad(false);
+        } catch (IOException x) { // não respondeu, ou demorou demais
+            if (Thread.interrupted()) throw new InterruptedException();
+            return Race.Check.bad(x instanceof HttpTimeoutException || x instanceof ConnectException || x instanceof UnknownHostException);
+        }
+    }
+
+    private static final int PROBE_BYTES = 192 * 1024;
+
+    private static int ms(long since) { return (int) ((System.nanoTime() - since) / 1_000_000); }
+
+    private static int left(long until) throws IOException {
+        long ms = (until - System.nanoTime()) / 1_000_000;
+        if (ms <= 0) throw new HttpTimeoutException("demorou demais");
+        return (int) ms;
+    }
+
+    private interface Cut extends AutoCloseable { @Override void close(); }
+
+    /** O prazo da resposta não vale para o corpo: um servidor que para no meio é cortado aqui. */
+    private static Cut closeAt(InputStream in, long until) {
+        Thread t = Thread.startVirtualThread(() -> {
+            try {
+                Thread.sleep(Duration.ofNanos(Math.max(1, until - System.nanoTime())));
+                in.close();
+            } catch (InterruptedException | IOException e) { /* terminou a tempo */ }
+        });
+        return t::interrupt;
+    }
+
+    /** Algum vídeo chegou? (Painéis respondem "200 OK" com uma página de erro ou com nada.) */
+    private static boolean video(byte[] data) {
+        int i = 0;
+        while (i < data.length && data[i] <= ' ' && data[i] > 0) i++;
+        return i < data.length && data[i] != '<' && data[i] != '{';
+    }
+
+    /** Primeira qualidade de uma playlist principal; `null` se ela já é a do vídeo. */
+    static String streamOf(String playlist) {
+        boolean next = false;
+        for (String line : playlist.split("\\r?\\n")) {
+            if (line.startsWith("#EXT-X-STREAM-INF")) next = true;
+            else if (next && !line.isBlank() && !line.startsWith("#")) return line.trim();
+        }
+        return null;
+    }
+
+    private static String lastPiece(String playlist) {
+        String last = null;
+        for (String line : playlist.split("\\r?\\n")) if (!line.isBlank() && !line.startsWith("#")) last = line.trim();
+        return last;
+    }
+
     /** Itens reescritos das playlists (sub-playlists, segmentos, chaves). */
     public Proxied proxyShort(String id, String range) {
         Link link = shortLinks.get(id);
@@ -439,6 +579,11 @@ public class ChannelService {
      * playlist ao vivo é baixada de novo a cada segmento: sem guardar, cada recarga pagava o redirecionamento outra vez.
      */
     private final ConcurrentHashMap<String, Resolved> finalUrls = new ConcurrentHashMap<>();
+
+    private void rememberFinal(String url, String target) {
+        if (finalUrls.size() > 2000) finalUrls.clear();
+        finalUrls.put(url, new Resolved(target, System.currentTimeMillis() + 5 * 60_000));
+    }
 
     private Proxied proxyUrl(String url, String range, Map<String, String> extra) {
         Resolved known = range == null ? finalUrls.get(url) : null;
@@ -476,8 +621,7 @@ public class ChannelService {
             String text = new String(data, StandardCharsets.UTF_8);
             if (!text.startsWith("#EXTM3U")) return new Proxied(r.statusCode(), type, data, null);
             if (r.statusCode() == 200 && target.equals(url) && !r.uri().equals(uri)) {
-                if (finalUrls.size() > 2000) finalUrls.clear();
-                finalUrls.put(url, new Resolved(r.uri().toString(), System.currentTimeMillis() + 5 * 60_000));
+                rememberFinal(url, r.uri().toString());
             }
             return new Proxied(r.statusCode(), "application/vnd.apple.mpegurl", rewrite(text, r.uri(), extra).getBytes(StandardCharsets.UTF_8), null);
         } catch (ApiException e) {
@@ -506,11 +650,15 @@ public class ChannelService {
         return out.toString();
     }
 
-    /** `headers`: os mesmos do canal, porque as sub-playlists e os segmentos costumam exigi-los também. */
+    /**
+     * `headers`: os mesmos do canal, porque as sub-playlists e os segmentos costumam exigi-los também. O código vai depois
+     * do `?` porque muitos servidores mudam o endereço do mesmo trecho a cada atualização da playlist, e o hls.js para o
+     * canal quando a parte antes do `?` muda.
+     */
     private String signedUrl(String url, Map<String, String> headers) {
         String id = sign("r:" + url + (headers.isEmpty() ? "" : "\n" + new java.util.TreeMap<>(headers))).substring(0, 22);
         shortLinks.put(id, new Link(url, headers));
-        return "/api/channels/r/" + id;
+        return "/api/channels/r/live?k=" + id;
     }
 
     private String sign(String data) {

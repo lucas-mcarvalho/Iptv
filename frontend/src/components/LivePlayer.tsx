@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
 import { Captions, Heart, List, Loader2, RotateCcw, RotateCw, Maximize, Minimize, PictureInPicture2, Pause, Play, RefreshCw, Settings, SkipBack, SkipForward, Tv, Volume2, VolumeX } from 'lucide-react'
 import type { Channel, LiveChannel } from '../api'
-import { hm, look, nowOf, pct } from '../lib'
+import { hm, look, nowOf, optionLabel, pct } from '../lib'
 import { LiveBadge, NumberTile, Progress } from './Cards'
+import type { BestList } from '../state/useBest'
 import { audioLabel, canPlayAudio, channelsLabel, langLabel, readAudioTracks, shortResolution, type AudioInfo } from '../mediaInfo'
 
 type Level = { index: number; label: string }
@@ -54,7 +55,7 @@ let lastOpen = 0
 const coarse = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
 
 /** Canal ao vivo: número e programa sobre o vídeo e, em tela cheia, a lista de canais que abre à esquerda. */
-export type LiveInfo = { current: LiveChannel; list: LiveChannel[]; now: number; onPick: (c: LiveChannel) => void }
+export type LiveInfo = { current: LiveChannel; list: LiveChannel[]; now: number; onPick: (c: LiveChannel) => void; best: BestList }
 
 export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNext, startAt, onProgress, live }: {
   channel: Channel
@@ -105,6 +106,13 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const touch = coarse()
   const expanded = fs || fake
 
+  // com várias listas, quem decide o que fazer quando o canal falha é a busca pela melhor
+  const best = live?.best
+  const many = (best?.options.length ?? 0) > 1
+  const bestRef = useRef(best)
+  bestRef.current = best
+  const fail = useCallback((why: string) => { if (!bestRef.current?.failed()) setErr(why) }, [])
+
   menuOpen.current = menu || ccMenu || drawer
   const startRef = useRef(startAt)
   startRef.current = startAt
@@ -121,21 +129,31 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   useEffect(() => {
     const v = video.current
     if (!v) return
-    setErr(undefined); setLoading(true); setLevels([]); setLevel(-1); setVod(channel.direct && !channel.hls); setCur(0); setDur(0); setGoto(null)
+    setErr(undefined); setLoading(true); setPlaying(false); setLevels([]); setLevel(-1); setVod(channel.direct && !channel.hls); setCur(0); setDur(0); setGoto(null)
+    if (!channel.playUrl) return // ainda procurando a melhor lista
     let h: Hls | undefined
     const at = startRef.current
     const seekStart = () => { if (at && at > 0 && isFinite(v.duration)) v.currentTime = Math.max(0, Math.min(at, v.duration - 5)) }
     v.addEventListener('loadedmetadata', seekStart, { once: true })
     // se nada tocar em 25 s, avisa em vez de ficar girando para sempre
-    const watchdog = window.setTimeout(() => { if (v.readyState < 3) setErr('Este canal demorou demais para responder.') }, 25000)
+    const watchdog = window.setTimeout(() => { if (v.readyState < 3) fail('Este canal demorou demais para responder.') }, many ? 12000 : 25000)
     // o pedido sai um instante depois: se o canal for trocado (ou o React remontar o player) antes disso, nada é aberto.
     // Muitas contas IPTV aceitam uma conexão só, e um pedido abandonado atrasa ou derruba o seguinte.
     let load = () => {}
+    let dead = false
     if (channel.direct && !channel.hls) {
-      v.onerror = () => setErr('Não foi possível abrir este vídeo. O arquivo pode ter saído do ar ou usar um formato que o navegador não toca.')
+      v.onerror = () => fail('Não foi possível abrir este vídeo. O arquivo pode ter saído do ar ou usar um formato que o navegador não toca.')
       load = () => { v.src = channel.playUrl; v.play().catch(() => {}) }
     } else if (Hls.isSupported()) {
-      h = new Hls({ maxBufferLength: 20, enableWorker: true, lowLatencyMode: false })
+      h = new Hls({
+        maxBufferLength: 20, enableWorker: true, lowLatencyMode: false,
+        // há outra lista para tentar: desiste mais cedo desta
+        ...(many && {
+          manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 12000, timeoutRetry: null, errorRetry: null } },
+          playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 6000, maxLoadTimeMs: 10000, timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 }, errorRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 1000 } } },
+          fragLoadPolicy: { default: { maxTimeToFirstByteMs: 6000, maxLoadTimeMs: 20000, timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 }, errorRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 1000 } } },
+        }),
+      })
       hls.current = h
       h.attachMedia(v)
       load = () => h?.loadSource(channel.playUrl)
@@ -150,36 +168,44 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
         v.play().catch(() => setLoading(false))
       })
       let netRetries = 0, mediaRetries = 0
+      h.on(Hls.Events.FRAG_BUFFERED, () => { netRetries = 0; mediaRetries = 0; dead = false }) // o vídeo voltou a chegar
       h.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return
         // sem a playlist principal não há o que retomar (startLoad não a baixa de novo): avisa já, com o motivo
         if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT
           || data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) {
           window.clearTimeout(watchdog)
-          setErr(manifestError(data.details, data.response?.code))
+          fail(manifestError(data.details, data.response?.code))
           return
         }
         // tenta se recuperar antes de avisar (trocas de anúncio e quedas de rede são comuns em TV ao vivo)
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) { netRetries++; h?.startLoad(); return }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < (many ? 1 : 3)) { netRetries++; h?.startLoad(); return }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) { mediaRetries++; h?.recoverMediaError(); return }
-        if (v.currentTime > 0 && !v.paused && !v.ended && v.readyState > 2) return // continua tocando
-        setErr('Este canal está indisponível no momento. Listas públicas mudam e falham com frequência.')
+        if (v.currentTime > 0 && !v.paused && !v.ended && v.readyState > 2) { dead = true; return } // ainda há vídeo baixado: segue até ele acabar
+        fail('Este canal está indisponível no momento. Listas públicas mudam e falham com frequência.')
       })
     } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
-      v.onerror = () => setErr('Este canal está indisponível no momento.')
+      v.onerror = () => fail('Este canal está indisponível no momento.')
       load = () => { v.src = channel.playUrl; v.play().catch(() => {}) }
     } else {
       setErr('Este navegador não suporta reprodução de TV ao vivo (HLS).')
     }
+    // ao vivo: percebe o canal que parou no meio sem avisar
+    let last = -1, since = Date.now()
+    const stuck = !bestRef.current ? 0 : window.setInterval(() => {
+      if (v.paused || v.currentTime !== last || !navigator.onLine) { last = v.currentTime; since = Date.now(); return }
+      if (last > 0 && Date.now() - since > (dead ? 500 : 8000)) { since = Date.now(); fail('O canal parou de transmitir.') }
+    }, 500)
     const opening = window.setTimeout(() => { lastOpen = Date.now(); load() }, Date.now() - lastOpen < 600 ? 250 : 0)
     return () => {
       window.clearTimeout(opening)
       window.clearTimeout(watchdog)
+      window.clearInterval(stuck)
       v.removeEventListener('loadedmetadata', seekStart)
       h?.destroy(); hls.current = undefined
       v.onerror = null; v.removeAttribute('src'); v.load()
     }
-  }, [channel.playUrl, channel.direct, channel.hls, tries])
+  }, [channel.playUrl, channel.direct, channel.hls, tries, fail]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // qualidade e áudio do que está tocando
   useEffect(() => {
@@ -457,7 +483,8 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
   const chip = 'shrink-0 rounded-md bg-nav/75 px-2 py-1 text-xs font-semibold leading-none'
   const menuTitle = 'px-3 py-1.5 font-display text-base font-bold'
 
-  const uiVisible = showUi || !playing || !!err
+  const problem = err ?? best?.error
+  const uiVisible = showUi || !playing || !!problem
   const btn = 'grid h-10 w-10 shrink-0 place-items-center rounded-full transition hover:bg-surface2'
   const size = fake ? 'fixed inset-0 z-[100] h-[100dvh] w-screen'
     : fs ? 'h-full w-full'
@@ -477,22 +504,27 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
           if (!hls.current && isFinite(d) && d > 0) setVod(true) // HLS nativo (Safari): duração finita = vídeo gravado
         }}
         onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-        onWaiting={() => setLoading(true)} onPlaying={() => { setLoading(false); setErr(undefined); setPlaying(true) }} onCanPlay={() => setLoading(false)} />
+        onWaiting={() => setLoading(true)} onPlaying={() => { setLoading(false); setErr(undefined); setPlaying(true); best?.started() }} onCanPlay={() => setLoading(false)} />
 
-      {loading && !err && <div className="pointer-events-none absolute inset-0 grid place-items-center"><Loader2 size={44} className="animate-spin text-accent-text" /></div>}
+      {(loading || best?.searching) && !problem && (
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+          <Loader2 size={44} className="animate-spin text-accent-text" />
+          {best?.searching && many && <p role="status" className="text-sm font-semibold">{best.note}</p>}
+        </div>
+      )}
 
-      {!playing && !loading && !err && (
+      {!playing && !loading && !best?.searching && !problem && (
         <button onClick={toggle} aria-label="Reproduzir" className="absolute left-1/2 top-1/2 grid h-16 w-16 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-accent text-onaccent transition active:scale-95">
           <Play size={30} fill="currentColor" className="ml-1" />
         </button>
       )}
 
-      {err && (
+      {problem && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-nav/90 p-6 text-center">
           <Tv size={34} className="text-muted" />
-          <p className="max-w-sm text-sm">{err}</p>
+          <p className="max-w-sm text-sm">{problem}</p>
           <div className="flex flex-wrap justify-center gap-2">
-            <button onClick={() => setTries((n) => n + 1)} className="flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-onaccent"><RefreshCw size={15} />Tentar de novo</button>
+            <button onClick={() => (many ? best!.auto() : setTries((n) => n + 1))} className="flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-onaccent"><RefreshCw size={15} />Tentar de novo</button>
             {onNext && <button onClick={onNext} className="flex items-center gap-1.5 rounded-xl bg-surface2 px-4 py-2.5 text-sm font-semibold"><SkipForward size={15} />Próximo canal</button>}
           </div>
         </div>
@@ -503,6 +535,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
         {!vod && <LiveBadge className="shrink-0" />}
         <span className="truncate text-sm font-semibold sm:text-base">{live && !expanded ? '' : channel.name}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {best?.option && best.lists > 1 && <span className={`${chip} max-w-[9rem] truncate sm:max-w-[16rem]`} title="Lista em uso">Lista: {best.option.list}</span>}
           {res && <span className={chip} title="Qualidade do vídeo">{res}</span>}
           {audioShort && <span className={`${chip} hidden sm:inline`} title="Áudio">{audioShort}</span>}
           {live && expanded && <NumberTile c={live.current} on className="h-14 w-14 text-lg" />}
@@ -513,6 +546,18 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
         style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
         {menu && (
           <div className="absolute bottom-full right-2 mb-1 max-h-[min(22rem,55vh)] min-w-48 max-w-72 overflow-y-auto rounded-2xl bg-surface p-2 text-sm" onClick={(e) => e.stopPropagation()}>
+            {best && many && (
+              <>
+                <div className={menuTitle}>{best.lists > 1 ? 'Lista' : 'Versão'}</div>
+                <button onClick={() => { best.auto(); setMenu(false) }} className={`block w-full rounded-lg px-3 py-2 text-left transition hover:bg-surface2 ${best.manual ? '' : 'font-semibold text-accent-text'}`}>Automático</button>
+                {best.options.map((o) => (
+                  <button key={o.id} onClick={() => { best.pick(o.id); setMenu(false) }}
+                    className={`block w-full rounded-lg px-3 py-2 text-left transition hover:bg-surface2 ${best.manual && best.option?.id === o.id ? 'font-semibold text-accent-text' : ''}`}>
+                    {optionLabel(o, best.lists)}{!best.manual && best.option?.id === o.id ? ' (em uso)' : ''}
+                  </button>
+                ))}
+              </>
+            )}
             <div className={menuTitle}>Qualidade</div>
             {levels.length > 1 ? [{ index: -1, label: 'Automática' }, ...levels].map((l) => (
               <button key={l.index} onClick={() => pickLevel(l.index)}
@@ -587,7 +632,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
                 <Captions size={20} className={sub !== 'off' ? 'text-accent-text' : ''} />
               </button>
             )}
-            {(res || levels.length > 1 || audios.length > 0) && <button className={btn} onClick={() => { setMenu((m) => !m); setCcMenu(false) }} title="Qualidade e áudio" aria-label="Qualidade e áudio"><Settings size={20} /></button>}
+            {(many || res || levels.length > 1 || audios.length > 0) && <button className={btn} onClick={() => { setMenu((m) => !m); setCcMenu(false) }} title={many ? 'Lista, qualidade e áudio' : 'Qualidade e áudio'} aria-label={many ? 'Lista, qualidade e áudio' : 'Qualidade e áudio'}><Settings size={20} /></button>}
             {typeof document !== 'undefined' && document.pictureInPictureEnabled && !touch && <button className={btn} onClick={pip} title="Picture-in-Picture" aria-label="Picture-in-Picture"><PictureInPicture2 size={20} /></button>}
             <button className={btn} onClick={toggleFs} title="Tela cheia (f)" aria-label="Tela cheia">{expanded ? <Minimize size={20} /> : <Maximize size={20} />}</button>
           </span>

@@ -20,18 +20,25 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 @RestController
 @RequestMapping("/api/channels")
 public class ChannelController {
-    public record SourceView(Long id, String name, String origin, String url, boolean builtin, int position, String kind) {
+    public record SourceView(Long id, String name, String origin, String url, boolean builtin, int position, String kind, boolean enabled) {
         static SourceView of(ChannelSource s) {
-            return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition(), GuideService.isGuide(s) ? "EPG" : s.getKind() == null ? "M3U" : s.getKind());
+            return new SourceView(s.getId(), s.getName(), s.getOrigin(), s.getUrl(), s.isBuiltin(), s.getPosition(), GuideService.isGuide(s) ? "EPG" : s.getKind() == null ? "M3U" : s.getKind(), s.isEnabled());
         }
     }
 
     /** `kind`: M3U (link), TEXT (`content` colado), STALKER (`url` do portal + `mac`) ou EPG (`url` de um guia XMLTV). */
     public record AddSource(String name, String url, String origin, String section, String kind, String mac, String content) {}
 
-    private final ChannelService service;
+    /** O que vier vazio continua como está. */
+    public record EditSource(String name, String url, Boolean enabled) {}
 
-    public ChannelController(ChannelService service) { this.service = service; }
+    private final ChannelService service;
+    private final IptvLibraryService library;
+
+    public ChannelController(ChannelService service, IptvLibraryService library) {
+        this.service = service;
+        this.library = library;
+    }
 
     /** `minListKb`: tamanho mínimo da lista (0 = sem mínimo); `maxListMb`: tamanho máximo; os demais são a faixa permitida para o máximo. */
     public record Limits(int minListKb, int maxListMb, int minMb, int maxMb, int defaultMb) {}
@@ -59,8 +66,17 @@ public class ChannelController {
         return SourceView.of(service.addSource(req.name(), req.url(), req.origin(), req.section(), req.kind(), req.mac(), req.content()));
     }
 
+    @PutMapping("/sources/{id}")
+    public SourceView edit(@PathVariable long id, @RequestBody EditSource req) {
+        return SourceView.of(service.updateSource(id, req.name(), req.url(), req.enabled()));
+    }
+
+    /** Os canais salvos por esta lista passam para outra que também os tenha. */
     @DeleteMapping("/sources/{id}")
-    public void delete(@PathVariable long id) { service.deleteSource(id); }
+    public void delete(@PathVariable long id) {
+        library.moveChannels(id);
+        service.deleteSource(id);
+    }
 
     @GetMapping
     public List<Channel> channels(@RequestParam long source) { return service.channels(source); }
@@ -74,8 +90,9 @@ public class ChannelController {
     }
 
     @GetMapping("/r/{id}")
-    public ResponseEntity<StreamingResponseBody> relay(@PathVariable String id, @RequestHeader(value = "Range", required = false) String range) {
-        return respond(service.proxyShort(id, range));
+    public ResponseEntity<StreamingResponseBody> relay(@PathVariable String id, @RequestParam(value = "k", required = false) String k,
+                                                       @RequestHeader(value = "Range", required = false) String range) {
+        return respond(service.proxyShort(k != null ? k : id, range));
     }
 
     /** Alguns servidores mandam um Content-Type inválido (ex.: "None"); isso não pode derrubar o canal. */

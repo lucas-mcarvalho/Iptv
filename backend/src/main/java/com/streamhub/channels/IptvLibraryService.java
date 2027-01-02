@@ -1,6 +1,8 @@
 package com.streamhub.channels;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -11,11 +13,12 @@ import org.springframework.transaction.annotation.Transactional;
 
 import com.streamhub.config.ApiException;
 
-/** "Salvos" (filmes, séries e canais) e "Continuar assistindo" (filmes e séries) de cada lista IPTV. */
+/** "Salvos" (filmes e séries de cada lista IPTV; canais de todas elas) e "Continuar assistindo" (filmes e séries). */
 @Service
 public class IptvLibraryService {
     static final String SAVED = "SAVED";
     static final String RESUME = "RESUME";
+    private static final String LIVE = "LIVE";
     /** A partir dessa fração assistida o filme/episódio conta como visto (créditos). */
     static final double FINISHED = 0.93;
     /** Abaixo disso não vale guardar um "continuar" novo (abriu e fechou). */
@@ -32,32 +35,89 @@ public class IptvLibraryService {
 
     private final IptvLibraryRepository repo;
     private final IptvService iptv;
+    private final LiveService live;
 
-    public IptvLibraryService(IptvLibraryRepository repo, IptvService iptv) {
+    public IptvLibraryService(IptvLibraryRepository repo, IptvService iptv, LiveService live) {
         this.repo = repo;
         this.iptv = iptv;
+        this.live = live;
     }
 
     // ---------- salvos ----------
 
-    /** Itens salvos, do mais recente ao mais antigo. Os que saíram da lista vêm sem `playUrl`. */
+    /**
+     * Itens salvos, do mais recente ao mais antigo: filmes e séries desta lista e os canais salvos por qualquer lista, porque
+     * os canais são os mesmos em todas. Os que saíram vêm sem `playUrl`.
+     */
     @Transactional
     public List<IptvService.Item> saved(long sourceId) {
         Set<String> seen = new HashSet<>();
-        return repo.findAllBySourceIdAndListOrderByUpdatedAtDesc(sourceId, SAVED).stream().map(e -> current(sourceId, e))
+        List<IptvLibraryEntry> all = new ArrayList<>(repo.findAllBySourceIdAndListOrderByUpdatedAtDesc(sourceId, SAVED));
+        all.addAll(repo.findAllByListAndTypeAndSourceIdNotOrderByUpdatedAtDesc(SAVED, LIVE, sourceId));
+        all.sort(Comparator.comparing(IptvLibraryEntry::getUpdatedAt).reversed());
+        return all.stream().map(e -> LIVE.equals(e.getType()) ? channel(sourceId, e) : current(sourceId, e))
             .filter(it -> seen.add(it.type() + "|" + it.id())).toList();
     }
 
     @Transactional
     public void save(long sourceId, SaveRequest r) {
-        check(r.type(), Set.of("MOVIE", "SERIES", "LIVE"), r.id(), r.name());
+        check(r.type(), Set.of("MOVIE", "SERIES", LIVE), r.id(), r.name());
+        if (LIVE.equals(r.type())) { // guarda na lista de onde o canal vem, com o nome que ele tem nela
+            LiveService.Ref ref = LiveService.ref(sourceId, r.id());
+            if (ref == null) throw new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", "Canal inválido");
+            String name = live.nameOf(sourceId, ref);
+            IptvLibraryEntry e = entry(ref.source(), SAVED, LIVE, String.valueOf(ref.item()));
+            fill(e, name != null ? name : r.name(), r.poster(), r.group(), null);
+            repo.save(e);
+            return;
+        }
         IptvLibraryEntry e = entry(sourceId, SAVED, r.type(), r.id());
         fill(e, r.name(), r.poster(), r.group(), r.year());
         repo.save(e);
     }
 
+    /** Um canal pode ter sido salvo por mais de uma lista: sai de todas. */
     @Transactional
-    public void unsave(long sourceId, String type, String id) { remove(sourceId, SAVED, type, id); }
+    public void unsave(long sourceId, String type, String id) {
+        if (!LIVE.equals(type)) { remove(sourceId, SAVED, type, id); return; }
+        for (IptvLibraryEntry e : repo.findAllByListAndType(SAVED, LIVE)) {
+            if (channel(sourceId, e).id().equals(id)) repo.delete(e);
+        }
+    }
+
+    /** Antes de remover uma lista: os canais salvos por ela passam para outra que também os tenha. */
+    @Transactional
+    public void moveChannels(long removed) {
+        for (IptvLibraryEntry e : repo.findAllBySourceIdAndListOrderByUpdatedAtDesc(removed, SAVED)) {
+            if (!LIVE.equals(e.getType())) continue;
+            LiveService.Ref to;
+            String name;
+            try {
+                to = live.elsewhere(removed, removed, e.getName());
+                name = to == null ? null : live.nameOf(removed, to);
+            } catch (ApiException x) { // nenhuma lista abre agora
+                return;
+            }
+            if (to == null || repo.findBySourceIdAndListAndTypeAndItemId(to.source(), SAVED, LIVE, String.valueOf(to.item())).isPresent()) continue;
+            e.setSourceId(to.source());
+            e.setItemId(String.valueOf(to.item()));
+            e.setName(cut(name, 500));
+            repo.save(e);
+        }
+    }
+
+    /** O canal salvo com o id que as telas usam; se a lista dele não abre ou ele saiu de todas, os dados guardados. */
+    private IptvService.Item channel(long sourceId, IptvLibraryEntry e) {
+        LiveService.Ref ref = LiveService.ref(e.getSourceId(), e.getItemId());
+        try {
+            // a lista mudou e outro canal está nessa posição: vale o nome
+            if (ref != null && !e.getName().equals(live.nameOf(sourceId, ref))) ref = null;
+            IptvService.Item it = live.savedItem(sourceId, ref, e.getName());
+            if (it != null) return it;
+        } catch (ApiException x) { /* nenhuma lista abre agora */ }
+        String id = e.getSourceId() == sourceId ? e.getItemId() : e.getSourceId() + "-" + e.getItemId();
+        return new IptvService.Item(id, LIVE, e.getName(), e.getPoster(), e.getGroup(), null, null, false, false, null);
+    }
 
     // ---------- continuar assistindo ----------
 

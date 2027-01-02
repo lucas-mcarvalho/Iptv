@@ -1,10 +1,10 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Bell, CalendarDays, Check, ListVideo, LogOut, Plus, Trash2 } from 'lucide-react'
+import { Bell, CalendarDays, Check, ListVideo, LogOut, Pencil, Plus, Power, Trash2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { api, auth, type ChannelSource, type ListLimits, type TmdbStatus } from '../api'
 import { NumberTile } from '../components/Cards'
 import { useToast } from '../components/Toast'
-import { btn, btnGhost, input, Notice, PageTitle, Spinner } from '../components/ui'
+import { btn, btnGhost, input, Modal, Notice, PageTitle, Spinner } from '../components/ui'
 import { useAsync } from '../hooks'
 import { dayLabel, hm } from '../lib'
 import { useIptv } from '../state/Iptv'
@@ -14,6 +14,27 @@ function Box({ title, children, action }: { title: string; children: ReactNode; 
   return <section className="rounded-3xl bg-surface p-5 md:p-6"><div className="mb-3 flex items-center justify-between gap-3"><h2 className="font-display text-xl font-bold tracking-tight">{title}</h2>{action}</div>{children}</section>
 }
 
+/** O endereço atual não aparece, porque costuma trazer usuário e senha. */
+function EditList({ s, onClose, onDone }: { s: ChannelSource; onClose: () => void; onDone: () => void }) {
+  const toast = useToast()
+  const [name, setName] = useState(s.name)
+  const [url, setUrl] = useState('')
+  const [busy, setBusy] = useState(false)
+  const save = async () => {
+    setBusy(true)
+    try { await api(`/channels/sources/${s.id}`, { method: 'PUT', json: { name, url: url.trim() || undefined } }); toast('Lista salva'); onDone() }
+    catch (e) { toast((e as Error).message, 'err'); setBusy(false) }
+  }
+  return (
+    <Modal title="Editar lista" onClose={onClose}>
+      <label className="text-sm text-muted">Nome<input className={input + ' mb-3 mt-1'} value={name} onChange={(e) => setName(e.target.value)} /></label>
+      {s.kind !== 'TEXT' && <label className="text-sm text-muted">{s.kind === 'STALKER' ? 'Novo portal' : 'Novo link'} (vazio: continua o atual)<input className={input + ' mb-2 mt-1'} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="http://…" /></label>}
+      <p className="mb-4 text-xs text-muted">Ao trocar o link, os favoritos e o que você estava assistindo continuam.</p>
+      <button className={btn} disabled={busy || !name.trim()} onClick={save}>{busy ? 'Salvando…' : 'Salvar'}</button>
+    </Modal>
+  )
+}
+
 function Sources() {
   const { src, setAdding } = useIptv()
   const toast = useToast()
@@ -21,17 +42,26 @@ function Sources() {
     if (!confirm(`Remover "${s.name}"?`)) return
     try { await api(`/channels/sources/${s.id}`, { method: 'DELETE' }); if (src.current?.id === s.id) src.pick(null); src.reload(); toast('Removida') } catch (e) { toast((e as Error).message, 'err') }
   }
-  const bin = (s: ChannelSource) => <button onClick={() => remove(s)} aria-label={`Remover ${s.name}`} title="Remover" className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-muted transition hover:bg-surface2 hover:text-bad"><Trash2 size={16} /></button>
+  const [editing, setEditing] = useState<ChannelSource | null>(null)
+  const toggle = async (s: ChannelSource) => {
+    try { await api(`/channels/sources/${s.id}`, { method: 'PUT', json: { enabled: !s.enabled } }); src.reload(); toast(s.enabled ? `${s.name} desligada` : `${s.name} ligada`) } catch (e) { toast((e as Error).message, 'err') }
+  }
+  const tool = 'grid h-11 w-9 shrink-0 place-items-center rounded-xl text-muted transition hover:bg-surface2 hover:text-fg'
+  const bin = (s: ChannelSource) => <button onClick={() => remove(s)} aria-label={`Remover ${s.name}`} title="Remover" className="grid h-11 w-9 shrink-0 place-items-center rounded-xl text-muted transition hover:bg-surface2 hover:text-bad"><Trash2 size={16} /></button>
   return (
     <Box title="Listas e guia" action={<button className={btnGhost} onClick={() => setAdding(true)}><Plus size={16} />Adicionar</button>}>
       {src.error && <Notice text={src.error} />}
+      {src.lists.length > 1 && <p className="mb-3 text-sm text-muted">Os canais de todas as listas ligadas aparecem juntos, e cada um abre pela lista que estiver melhor. A lista marcada é a dos filmes e séries.</p>}
       <div className="space-y-1.5">
         {src.lists.map((s) => { const on = s.id === src.current?.id; return (
           <div key={s.id} className="flex items-center gap-1">
-            <button onClick={() => src.pick(s.id)} aria-pressed={on} className={`flex min-w-0 flex-1 items-center gap-3 rounded-xl px-4 py-3 text-left text-sm font-semibold transition ${on ? 'bg-accent text-onaccent' : 'bg-surface2/60 hover:bg-surface2'}`}><ListVideo size={17} className="shrink-0" /><span className="truncate">{s.name}</span>{on && <Check size={17} className="ml-auto shrink-0" />}</button>{bin(s)}
+            <button onClick={() => src.pick(s.id)} disabled={!s.enabled} aria-pressed={on} className={`flex min-w-0 flex-1 disabled:opacity-50 items-center gap-3 rounded-xl px-4 py-3 text-left text-sm font-semibold transition ${on ? 'bg-accent text-onaccent' : 'bg-surface2/60 hover:bg-surface2'}`}><ListVideo size={17} className="shrink-0" /><span className="truncate">{s.name}{s.enabled ? '' : ' (desligada)'}</span>{on && <Check size={17} className="ml-auto shrink-0" />}</button>
+            <button onClick={() => toggle(s)} aria-pressed={s.enabled} aria-label={`${s.enabled ? 'Desligar' : 'Ligar'} ${s.name}`} title={s.enabled ? 'Desligar' : 'Ligar'} className={tool}><Power size={16} className={s.enabled ? 'text-accent-text' : ''} /></button>
+            <button onClick={() => setEditing(s)} aria-label={`Editar ${s.name}`} title="Editar" className={tool}><Pencil size={15} /></button>{bin(s)}
           </div>) })}
         {src.guides.map((s) => <div key={s.id} className="flex items-center gap-1"><div className="flex min-w-0 flex-1 items-center gap-3 rounded-xl px-4 py-3 text-sm"><CalendarDays size={17} className="shrink-0 text-accent" /><span className="truncate"><b className="font-semibold">{s.name}</b> <span className="text-muted">guia de programação</span></span></div>{bin(s)}</div>)}
       </div>
+      {editing && <EditList s={editing} onClose={() => setEditing(null)} onDone={() => { setEditing(null); src.reload() }} />}
     </Box>
   )
 }

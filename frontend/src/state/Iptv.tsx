@@ -16,11 +16,11 @@ const FAV_KEY = 'streamhub.iptv.favs'
 
 export const itemKey = (it: { type: string; id: string }) => `${it.type}|${it.id}`
 const saveBody = (it: IptvItem) => ({ type: it.type, id: it.id, name: it.name, poster: it.poster, group: it.group, year: it.year })
-export const liveItem = (c: LiveChannel): IptvItem => ({ id: c.id, type: 'LIVE', name: c.fullName, poster: c.logo, group: c.group, hls: c.hls, direct: c.direct, playUrl: c.playUrl })
+export const liveItem = (c: LiveChannel): IptvItem => ({ id: c.main, type: 'LIVE', name: c.fullName, poster: c.logo, group: c.group, hls: c.hls, direct: c.direct, playUrl: c.playUrl })
 const asChannel = (it: { id: string; name: string; poster?: string; group: string; hls: boolean; direct: boolean; playUrl?: string }): Channel =>
   ({ id: Number(it.id) || 0, name: it.name, logo: it.poster, group: it.group, genres: [], hls: it.hls, direct: it.direct, playUrl: it.playUrl ?? '' })
 
-/** Salvos e "continuar assistindo" da lista atual. Ficam no servidor, então valem em qualquer aparelho. */
+/** Salvos e "continuar assistindo" da lista atual (canais salvos valem em todas). Ficam no servidor, então valem em qualquer aparelho. */
 function useLibrary(source: number | null) {
   const toast = useToast()
   const [saved, setSaved] = useState<IptvItem[]>([])
@@ -65,7 +65,8 @@ function useSources() {
   const [picked, setPicked] = useState<number | null>(() => Number(store.get(SOURCE_KEY)) || null)
   const all = data ?? []
   const lists = all.filter((s) => s.kind !== 'EPG')
-  const current = lists.find((s) => s.id === picked) ?? lists[0] ?? null
+  const on = lists.filter((s) => s.enabled)
+  const current = on.find((s) => s.id === picked) ?? on[0] ?? null
   const pick = (id: number | null) => { setPicked(id); if (id != null) store.set(SOURCE_KEY, String(id)) }
   return { lists, guides: all.filter((s) => s.kind === 'EPG'), loading, error, reload, current, pick }
 }

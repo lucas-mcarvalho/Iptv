@@ -56,10 +56,9 @@ public class GuideService {
         return out.stream().limit(MAX_GUIDES).toList();
     }
 
-    /** Guias da lista que já estão prontos. Na primeira vez espera um pouco; se não der tempo, seguem baixando. */
-    List<Xmltv.Guide> guides(ChannelSource list) {
+    /** Guias da lista que já estão prontos. Na primeira vez espera até `until` (ms); se não der tempo, seguem baixando. */
+    List<Xmltv.Guide> guides(ChannelSource list, long until) {
         List<Xmltv.Guide> out = new ArrayList<>();
-        long until = System.currentTimeMillis() + 6000;
         for (String url : urls(list)) {
             Loaded l = cache.get(url);
             if (l == null || l.expires() < System.currentTimeMillis()) {

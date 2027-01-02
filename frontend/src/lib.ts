@@ -51,6 +51,9 @@ export function useNow(every = 20_000) {
 export const liveAsChannel = (c: Pick<LiveChannel, 'id' | 'name' | 'logo' | 'group' | 'hls' | 'direct' | 'playUrl'>): Channel =>
   ({ id: Number(c.id) || 0, name: c.name, logo: c.logo, group: c.group, genres: [], hls: c.hls, direct: c.direct, playUrl: c.playUrl })
 
+/** "Full HD, Minha lista"; com uma lista só, basta a qualidade. */
+export const optionLabel = (o: { label: string; list: string }, lists: number) => (lists > 1 ? `${o.list}, ${o.label}` : o.label)
+
 /** Um canal de cada gênero por vez, para uma fileira variada (as listas vêm agrupadas). */
 export function mixed(list: LiveChannel[], max: number) {
   const by = new Map<string, LiveChannel[]>()

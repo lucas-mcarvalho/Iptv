@@ -5,6 +5,7 @@ import java.util.List;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -56,6 +57,10 @@ public class IptvController {
 
     @GetMapping("/{source}/live/{id}")
     public LiveService.LiveDetail channel(@PathVariable long source, @PathVariable String id) { return live.detail(source, id); }
+
+    /** Testa as opções do canal (todas as listas e qualidades) e diz qual abrir. */
+    @PostMapping("/{source}/live/{id}/best")
+    public LiveService.Best best(@PathVariable long source, @PathVariable String id, @RequestBody LiveService.BestRequest req) { return live.best(source, id, req); }
 
     // ---------- salvos ----------
 
