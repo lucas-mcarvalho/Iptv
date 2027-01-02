@@ -49,6 +49,9 @@ function manifestError(details: string, status?: number) {
   return 'O servidor deste canal não respondeu. Listas públicas mudam e falham com frequência.'
 }
 
+/** Ao vivo, sem imagem por esse tempo: o canal caiu. Antes disso, o player insiste na mesma lista. */
+const DOWN = 20_000
+
 /** Quando o último vídeo começou a abrir: trocas seguidas de canal esperam um pouco, para não abrir os que só passaram. */
 let lastOpen = 0
 
@@ -140,7 +143,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
     // o pedido sai um instante depois: se o canal for trocado (ou o React remontar o player) antes disso, nada é aberto.
     // Muitas contas IPTV aceitam uma conexão só, e um pedido abandonado atrasa ou derruba o seguinte.
     let load = () => {}
-    let dead = false
+    let retry = 0
     if (channel.direct && !channel.hls) {
       v.onerror = () => fail('Não foi possível abrir este vídeo. O arquivo pode ter saído do ar ou usar um formato que o navegador não toca.')
       load = () => { v.src = channel.playUrl; v.play().catch(() => {}) }
@@ -168,7 +171,7 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
         v.play().catch(() => setLoading(false))
       })
       let netRetries = 0, mediaRetries = 0
-      h.on(Hls.Events.FRAG_BUFFERED, () => { netRetries = 0; mediaRetries = 0; dead = false }) // o vídeo voltou a chegar
+      h.on(Hls.Events.FRAG_BUFFERED, () => { netRetries = 0; mediaRetries = 0 }) // o vídeo voltou a chegar
       h.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return
         // sem a playlist principal não há o que retomar (startLoad não a baixa de novo): avisa já, com o motivo
@@ -178,10 +181,15 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
           fail(manifestError(data.details, data.response?.code))
           return
         }
+        // já tocava: insiste na mesma lista; quem decide que ela caiu é o relógio de "sem imagem", abaixo
+        if (bestRef.current && v.currentTime > 0) {
+          window.clearTimeout(retry)
+          retry = window.setTimeout(() => { if (data.type === Hls.ErrorTypes.MEDIA_ERROR) h?.recoverMediaError(); else h?.startLoad() }, 1000)
+          return
+        }
         // tenta se recuperar antes de avisar (trocas de anúncio e quedas de rede são comuns em TV ao vivo)
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < (many ? 1 : 3)) { netRetries++; h?.startLoad(); return }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) { mediaRetries++; h?.recoverMediaError(); return }
-        if (v.currentTime > 0 && !v.paused && !v.ended && v.readyState > 2) { dead = true; return } // ainda há vídeo baixado: segue até ele acabar
         fail('Este canal está indisponível no momento. Listas públicas mudam e falham com frequência.')
       })
     } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
@@ -191,14 +199,16 @@ export default function LivePlayer({ channel, favorite, onFavorite, onPrev, onNe
       setErr('Este navegador não suporta reprodução de TV ao vivo (HLS).')
     }
     // ao vivo: percebe o canal que parou no meio sem avisar
-    let last = -1, since = Date.now()
+    let last = -1, since = Date.now(), nudged = false
     const stuck = !bestRef.current ? 0 : window.setInterval(() => {
-      if (v.paused || v.currentTime !== last || !navigator.onLine) { last = v.currentTime; since = Date.now(); return }
-      if (last > 0 && Date.now() - since > (dead ? 500 : 8000)) { since = Date.now(); fail('O canal parou de transmitir.') }
+      if (v.paused || v.currentTime !== last || !navigator.onLine) { last = v.currentTime; since = Date.now(); nudged = false; return }
+      if (last > 0 && !nudged && Date.now() - since > 8000) { nudged = true; h?.startLoad() }
+      if (last > 0 && Date.now() - since > DOWN) { since = Date.now(); fail('O canal parou de transmitir.') }
     }, 500)
     const opening = window.setTimeout(() => { lastOpen = Date.now(); load() }, Date.now() - lastOpen < 600 ? 250 : 0)
     return () => {
       window.clearTimeout(opening)
+      window.clearTimeout(retry)
       window.clearTimeout(watchdog)
       window.clearInterval(stuck)
       v.removeEventListener('loadedmetadata', seekStart)

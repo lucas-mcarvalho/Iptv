@@ -3,7 +3,7 @@
 Player web para listas **IPTV** (M3U / Xtream `get.php`, link `.m3u8`, arquivo local e portal Stalker/MAG). Separado do StreamHub principal (filmes, séries e animes).
 
 - Adicione uma ou mais listas M3U; os itens são separados em **Filmes**, **Séries** (com temporadas e episódios) e **Canais ao vivo**.
-- **Várias listas ao mesmo tempo**: os canais de todas as listas ligadas aparecem juntos, e o mesmo canal (mesmo escrito de outro jeito) vira um só. Ao abrir, o servidor testa as opções e toca a melhor; se ela cair ou travar, o player passa sozinho para outra. A lista em uso aparece sobre o vídeo, e dá para escolher à mão em *Lista, qualidade e áudio*. Cada conta é testada uma vez por vez, para respeitar o limite de telas.
+- **Várias listas ao mesmo tempo**: os canais de todas as listas ligadas aparecem juntos, e o mesmo canal (mesmo escrito de outro jeito) vira um só. Ao abrir, o servidor testa as opções e toca a melhor; o player fica nela até o fim e só passa para outra se ela cair de verdade (20 s sem imagem). A lista em uso aparece sobre o vídeo, e dá para escolher à mão em *Lista, qualidade e áudio*. Cada conta é testada uma vez por vez, para respeitar o limite de telas.
 - Em *Perfil*, cada lista pode ser editada, desligada (sem perder nada) ou removida. A lista marcada é a dos filmes e séries.
 - Tipos de fonte ao adicionar uma lista:
   - **Link**: lista M3U, link de um canal (`.m3u8`) ou de um vídeo (`.mp4`, `.mkv`…).
